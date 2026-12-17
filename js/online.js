@@ -1,6 +1,6 @@
 const DEFAULT_WS_URL = 'wss://vps-5161722-x.dattaweb.com/ws';
 
-/** Cliente WebSocket para salas online (1v1, equipos, todos contra todos). */
+/** Cliente WebSocket para salas online (1v1, equipos, todos contra todos) con reconexión automática. */
 export class OnlineClient {
   constructor(callbacks = {}) {
     this.url = new URLSearchParams(location.search).get('ws') || DEFAULT_WS_URL;
@@ -9,9 +9,24 @@ export class OnlineClient {
     this.playerId = null;
     this.room = null;
     this.pingTimer = null;
+    this.reconnectTimer = null;
+    this.reconnectAttempts = 0;
+    this.manualClose = false;
+    this.lastSession = null; // { roomId, playerId }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && !this.manualClose && this.lastSession) {
+        if (!this.ws || this.ws.readyState === WebSocket.CLOSED) {
+          clearTimeout(this.reconnectTimer);
+          this._tryRejoin();
+        }
+      }
+    });
   }
 
   connect() {
+    this.manualClose = false;
+    clearTimeout(this.reconnectTimer);
     if (this.ws && this.ws.readyState === WebSocket.OPEN) return Promise.resolve();
     if (this.ws && this.ws.readyState === WebSocket.CONNECTING) {
       return new Promise((res, rej) => {
@@ -26,6 +41,7 @@ export class OnlineClient {
 
       ws.addEventListener('open', () => {
         settled = true;
+        this.reconnectAttempts = 0;
         clearInterval(this.pingTimer);
         this.pingTimer = setInterval(() => this.send({ type: 'ping' }), 20000);
         resolve();
@@ -37,6 +53,7 @@ export class OnlineClient {
         if (msg.type === 'joined') {
           this.playerId = msg.playerId;
           this.room = msg.room;
+          this.lastSession = { roomId: msg.room.id, playerId: msg.playerId };
           this.cb.onState?.(msg.room, this.playerId);
         } else if (msg.type === 'room_state') {
           this.room = msg.room;
@@ -55,6 +72,11 @@ export class OnlineClient {
         } else if (msg.type === 'game_over') {
           this.room = msg.room;
           this.cb.onGameOver?.(msg);
+        } else if (msg.type === 'rejoin_failed') {
+          this.lastSession = null;
+          this.manualClose = true;
+          this.disconnect();
+          this.cb.onClose?.(msg.message || 'La sala expiró');
         } else if (msg.type === 'error') {
           this.cb.onError?.(msg.message || 'Error del servidor');
         }
@@ -63,8 +85,11 @@ export class OnlineClient {
       ws.addEventListener('close', () => {
         clearInterval(this.pingTimer);
         this.pingTimer = null;
-        if (this.ws === ws) {
-          this.ws = null;
+        if (this.ws !== ws) return;
+        this.ws = null;
+        if (!this.manualClose && this.lastSession) {
+          this._scheduleReconnect();
+        } else {
           this.room = null;
           this.cb.onClose?.();
         }
@@ -79,11 +104,43 @@ export class OnlineClient {
     });
   }
 
+  _scheduleReconnect() {
+    if (this.manualClose || !this.lastSession) return;
+    if (this.reconnectAttempts >= 12) {
+      this.lastSession = null;
+      this.room = null;
+      this.cb.onClose?.('Se perdió la conexión con la sala');
+      return;
+    }
+    const delays = [500, 1500, 3000, 5000];
+    const delay = delays[Math.min(this.reconnectAttempts, delays.length - 1)];
+    this.reconnectAttempts++;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = setTimeout(() => this._tryRejoin(), delay);
+  }
+
+  async _tryRejoin() {
+    if (this.manualClose || !this.lastSession) return;
+    const { roomId, playerId } = this.lastSession;
+    try {
+      await this.connect();
+      this.send({ type: 'rejoin', roomId, playerId });
+    } catch {
+      this._scheduleReconnect();
+    }
+  }
+
   disconnect() {
+    this.manualClose = true;
+    this.lastSession = null;
+    clearTimeout(this.reconnectTimer);
     clearInterval(this.pingTimer);
     this.pingTimer = null;
     if (this.ws) {
       const ws = this.ws;
+      if (ws.readyState === WebSocket.OPEN) {
+        try { ws.send(JSON.stringify({ type: 'leave' })); } catch { /* noop */ }
+      }
       this.ws = null;
       this.room = null;
       this.playerId = null;

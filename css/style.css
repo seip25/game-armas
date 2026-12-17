@@ -146,7 +146,14 @@ h2 { font-size: 13px; letter-spacing: 2px; text-transform: uppercase; color: var
 #join-code { text-transform: uppercase; letter-spacing: 2px; font-weight: 700; }
 #online-msg.err { color: #ff6b6b; }
 
-.lobby-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.lobby-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.lobby-actions { display: flex; gap: 8px; align-items: center; }
+.wa-btn {
+  border: 0; border-radius: 10px; background: #25D366; color: #082412;
+  font-family: inherit; font-weight: 800; cursor: pointer;
+}
+.wa-btn:hover { filter: brightness(1.06); }
+.player-list .badge.offline { background: rgba(255, 210, 63, 0.2); color: var(--accent-2); }
 .player-list { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; max-height: 200px; overflow-y: auto; }
 .player-list li {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;

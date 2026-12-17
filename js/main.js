@@ -18,8 +18,8 @@ const ui = {
   onlineName: $('online-name'), onlineColor: $('online-color'),
   createMode: $('create-mode'), createPass: $('create-pass'), createRoomBtn: $('create-room-btn'),
   joinCode: $('join-code'), joinPass: $('join-pass'), joinRoomBtn: $('join-room-btn'),
-  onlineMsg: $('online-msg'),
-  lobby: $('lobby'), lobbyCode: $('lobby-code'), lobbyCopy: $('lobby-copy'),
+  onlineMsg: $('online-msg'), installBtn: $('install-btn'),
+  lobby: $('lobby'), lobbyCode: $('lobby-code'), lobbyCopy: $('lobby-copy'), lobbyWhatsapp: $('lobby-whatsapp'),
   lobbyMode: $('lobby-mode'), lobbyTeamRow: $('lobby-team-row'),
   lobbyPlayers: $('lobby-players'), lobbyStart: $('lobby-start'), lobbyLeave: $('lobby-leave'),
   poseOverlay: $('pose-overlay'),
@@ -155,7 +155,26 @@ const state = {
   floorY: null, floorPoints: [],
   scanTimer: 0,
   onlineAlive: true,
+  roomPass: '',
 };
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('./sw.js').catch(() => {});
+}
+
+let deferredPrompt = null;
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredPrompt = e;
+  ui.installBtn.hidden = false;
+});
+ui.installBtn.addEventListener('click', async () => {
+  if (!deferredPrompt) return;
+  deferredPrompt.prompt();
+  await deferredPrompt.userChoice;
+  deferredPrompt = null;
+  ui.installBtn.hidden = true;
+});
 
 const poseDetector = new PoseDetector();
 const poseCtx = ui.poseOverlay.getContext('2d');
@@ -167,10 +186,10 @@ const online = new OnlineClient({
   onRespawned(msg) { handleOnlineRespawned(msg); },
   onGameOver(msg) { handleOnlineGameOver(msg); },
   onError(message) { setOnlineMsg(message, true); },
-  onClose() {
+  onClose(reason) {
     if (state.mode === 'online' || !ui.lobby.hidden) {
       exitToMenu();
-      setOnlineMsg('Se cerró la conexión con el servidor', true);
+      setOnlineMsg(reason || 'Se cerró la conexión con el servidor', true);
     }
   },
 });
@@ -286,11 +305,12 @@ async function connectAndRun(fn) {
 }
 
 ui.createRoomBtn.addEventListener('click', () => {
+  state.roomPass = ui.createPass.value.trim();
   connectAndRun(() => {
     online.createRoom({
       name: ui.onlineName.value,
       mode: ui.createMode.value,
-      password: ui.createPass.value,
+      password: state.roomPass,
       weaponId: state.weaponId,
       shirtColor: ui.onlineColor.value,
     });
@@ -300,15 +320,24 @@ ui.createRoomBtn.addEventListener('click', () => {
 ui.joinRoomBtn.addEventListener('click', () => {
   const code = ui.joinCode.value.trim().toUpperCase();
   if (!code) { setOnlineMsg('Ingresá el código de sala', true); return; }
+  state.roomPass = ui.joinPass.value.trim();
   connectAndRun(() => {
     online.joinRoom({
       roomId: code,
-      password: ui.joinPass.value,
+      password: state.roomPass,
       name: ui.onlineName.value,
       weaponId: state.weaponId,
       shirtColor: ui.onlineColor.value,
     });
   });
+});
+
+ui.lobbyWhatsapp.addEventListener('click', () => {
+  if (!online.room) return;
+  const link = `${location.origin}${location.pathname}?sala=${online.room.id}`;
+  const passTxt = state.roomPass ? `\nClave: ${state.roomPass}` : '';
+  const text = `¡Unite a mi sala de Game Armas!\nCódigo: ${online.room.id}${passTxt}\n${link}`;
+  window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank', 'noopener');
 });
 
 ui.lobbyCopy.addEventListener('click', async () => {
@@ -371,9 +400,10 @@ function renderLobby(room, myId) {
     const li = document.createElement('li');
     const teamTag = p.team ? `<span class="badge ${p.team}">${p.team === 'red' ? 'Rojo' : 'Azul'}</span>` : '';
     const hostTag = p.id === room.hostId ? '<span class="badge">Anfitrión</span>' : '';
+    const connTag = p.connected === false ? '<span class="badge offline">Reconectando…</span>' : '';
     const wName = WEAPONS[p.weaponId]?.name || p.weaponId;
     const cName = COLOR_LABELS[p.shirtColor] || p.shirtColor;
-    li.innerHTML = `<span><b>${p.name}</b> <small>(${wName} · ${cName})</small></span><span>${teamTag} ${hostTag}</span>`;
+    li.innerHTML = `<span><b>${p.name}</b> <small>(${wName} · ${cName})</small></span><span>${connTag} ${teamTag} ${hostTag}</span>`;
     ui.lobbyPlayers.append(li);
   }
 

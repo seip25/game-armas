@@ -44,6 +44,7 @@ function serializeRoom(room) {
       shirtColor: p.shirtColor,
       hp: p.hp,
       alive: p.alive,
+      connected: p.connected !== false,
       kills: p.kills,
       deaths: p.deaths,
     })),
@@ -93,23 +94,28 @@ function pickBalancedTeam(room) {
   return red <= blue ? 'red' : 'blue';
 }
 
-function removePlayerFromRoom(ws) {
-  const { id, roomId } = ws.data;
-  if (!roomId) return;
+function finalizeRemove(roomId, playerId) {
   const room = rooms.get(roomId);
-  ws.data.roomId = null;
   if (!room) return;
+  const player = room.players.get(playerId);
+  if (!player) return;
 
-  const player = room.players.get(id);
-  if (player?.respawnTimer) clearTimeout(player.respawnTimer);
-  room.players.delete(id);
+  if (player.disconnectTimer) {
+    clearTimeout(player.disconnectTimer);
+    player.disconnectTimer = null;
+  }
+  if (player.respawnTimer) {
+    clearTimeout(player.respawnTimer);
+    player.respawnTimer = null;
+  }
+  room.players.delete(playerId);
 
   if (room.players.size === 0) {
     rooms.delete(roomId);
     return;
   }
 
-  if (room.hostId === id) {
+  if (room.hostId === playerId) {
     const first = room.players.values().next().value;
     if (first) room.hostId = first.id;
   }
@@ -117,6 +123,35 @@ function removePlayerFromRoom(ws) {
   if (room.status === 'playing' && room.players.size < 2) {
     room.status = 'lobby';
   }
+
+  broadcast(room, { type: 'room_state', room: serializeRoom(room) });
+}
+
+function removePlayerFromRoom(ws, immediate = false) {
+  const { id, roomId } = ws.data;
+  if (!roomId) return;
+  const room = rooms.get(roomId);
+  ws.data.roomId = null;
+  if (!room) return;
+
+  const player = room.players.get(id);
+  if (!player) return;
+
+  if (immediate) {
+    finalizeRemove(roomId, id);
+    return;
+  }
+
+  // Período de gracia de 60s por si el jugador fue a WhatsApp a compartir el link
+  player.connected = false;
+  if (player.disconnectTimer) clearTimeout(player.disconnectTimer);
+  player.disconnectTimer = setTimeout(() => {
+    const currentRoom = rooms.get(roomId);
+    const currentPlayer = currentRoom?.players.get(id);
+    if (currentPlayer && !currentPlayer.connected) {
+      finalizeRemove(roomId, id);
+    }
+  }, 60000);
 
   broadcast(room, { type: 'room_state', room: serializeRoom(room) });
 }
@@ -182,14 +217,43 @@ function handleMessage(ws, raw) {
       shirtColor: sanitizeColor(msg.shirtColor),
       hp: 100,
       alive: true,
+      connected: true,
       kills: 0,
       deaths: 0,
       respawnTimer: null,
+      disconnectTimer: null,
     };
     room.players.set(playerId, player);
     rooms.set(roomId, room);
     ws.data.roomId = roomId;
     send(ws, { type: 'joined', playerId, room: serializeRoom(room) });
+    return;
+  }
+
+  if (msg.type === 'rejoin') {
+    const code = String(msg.roomId || '').trim().toUpperCase();
+    const room = rooms.get(code);
+    const oldId = String(msg.playerId || '');
+    const existing = room?.players.get(oldId);
+    if (!room || !existing) {
+      send(ws, { type: 'rejoin_failed', message: 'La sala expiró' });
+      return;
+    }
+    if (existing.disconnectTimer) {
+      clearTimeout(existing.disconnectTimer);
+      existing.disconnectTimer = null;
+    }
+    existing.ws = ws;
+    existing.connected = true;
+    ws.data.id = oldId;
+    ws.data.roomId = room.id;
+    send(ws, { type: 'joined', playerId: oldId, room: serializeRoom(room) });
+    broadcast(room, { type: 'room_state', room: serializeRoom(room) });
+    return;
+  }
+
+  if (msg.type === 'leave') {
+    removePlayerFromRoom(ws, true);
     return;
   }
 
@@ -224,9 +288,11 @@ function handleMessage(ws, raw) {
       shirtColor: sanitizeColor(msg.shirtColor),
       hp: 100,
       alive: room.status === 'playing',
+      connected: true,
       kills: 0,
       deaths: 0,
       respawnTimer: null,
+      disconnectTimer: null,
     };
     room.players.set(playerId, player);
     ws.data.roomId = room.id;
