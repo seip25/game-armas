@@ -1,20 +1,27 @@
 import * as THREE from 'three';
 import { WEAPONS, buildWeaponModel, renderWeaponPreviews } from './weapons.js';
-import { Enemy } from './enemies.js';
+import { Enemy, ENEMY_TYPES } from './enemies.js';
 import { FX } from './fx.js';
 import { LookController, requestOrientationPermission } from './look.js';
 import { initAudio, sfx, vibrate } from './audio.js';
+import { setupRenderer, createEnvTexture, createShadowCatcher, createArena, glowTexture } from './gfx.js';
+import { Pickup } from './pickups.js';
+import { Grenade } from './grenades.js';
 
 const $ = (id) => document.getElementById(id);
 const ui = {
   menu: $('menu'), hud: $('hud'), video: $('camera-feed'), noCamBg: $('no-camera-bg'),
   weaponList: $('weapon-list'), arStatus: $('ar-status'), arLabel: $('mode-ar-label'),
   start: $('start-btn'), exit: $('exit-btn'), fire: $('fire-btn'), reload: $('reload-btn'),
+  grenadeBtn: $('grenade-btn'), grenadeCount: $('grenade-count'),
   hpValue: $('hp-value'), hpFill: $('hp-fill'), wave: $('wave-value'), score: $('score-value'),
-  ammo: $('ammo-value'), mag: $('mag-value'), weaponName: $('weapon-name'),
-  crosshair: $('crosshair'), hitmarker: $('hitmarker'), banner: $('banner'),
-  vignette: $('damage-vignette'), indicators: $('indicators'), floaters: $('floaters'),
-  gameover: $('gameover'), goWave: $('go-wave'), goScore: $('go-score'), goDetail: $('go-detail'),
+  ammo: $('ammo-value'), mag: $('mag-value'), weaponName: $('weapon-name'), ammoPips: $('ammo-pips'),
+  crosshair: $('crosshair'), gazeRing: $('gaze-ring'), hitmarker: $('hitmarker'),
+  banner: $('banner'), streak: $('streak'), killfeed: $('killfeed'),
+  vignette: $('damage-vignette'), dmgDir: $('dmg-dir'), healFlash: $('heal-flash'),
+  indicators: $('indicators'), floaters: $('floaters'),
+  gameover: $('gameover'), goWave: $('go-wave'), goScore: $('go-score'),
+  goDetail: $('go-detail'), goStreak: $('go-streak'),
   retry: $('retry-btn'), backMenu: $('menu-btn'),
 };
 
@@ -24,6 +31,7 @@ renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.setClearColor(0x000000, 0);
 renderer.xr.enabled = true;
+setupRenderer(renderer);
 renderer.domElement.className = 'game';
 document.body.appendChild(renderer.domElement);
 
@@ -31,21 +39,50 @@ const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.01, 100);
 scene.add(camera);
 
-scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 1.6));
-const sun = new THREE.DirectionalLight(0xffffff, 2.2);
-sun.position.set(2, 5, 3);
-scene.add(sun);
-camera.add(new THREE.PointLight(0xffffff, 0.6, 2)); // ilumina el arma
+scene.environment = createEnvTexture(renderer);
+scene.environmentIntensity = 0.9;
 
-const fx = new FX(scene);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 0.6));
+const sun = new THREE.DirectionalLight(0xffffff, 2.5);
+sun.position.set(4, 10, 3);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+sun.shadow.camera.left = -12;
+sun.shadow.camera.right = 12;
+sun.shadow.camera.top = 12;
+sun.shadow.camera.bottom = -12;
+sun.shadow.camera.near = 0.5;
+sun.shadow.camera.far = 40;
+sun.shadow.bias = -0.0005;
+sun.shadow.normalBias = 0.02;
+scene.add(sun);
+scene.add(sun.target);
+camera.add(new THREE.PointLight(0xffffff, 0.5, 2));
+
+const fx = new FX(scene, renderer.getPixelRatio());
 const look = new LookController(camera, renderer.domElement);
 const raycaster = new THREE.Raycaster();
 const clock = new THREE.Clock();
 
-// Piso de referencia para probar en PC sin cámara
-const testGrid = new THREE.GridHelper(40, 40, 0x6a7b8c, 0x3a4652);
-testGrid.visible = false;
-scene.add(testGrid);
+const shadowCatcher = createShadowCatcher();
+shadowCatcher.visible = false;
+scene.add(shadowCatcher);
+
+const arena = createArena(renderer);
+scene.add(arena);
+scene.fog = arena.userData.fog;
+
+// Showcase del menú (3 bots haciendo idle detrás de la tarjeta)
+const showcaseGroup = new THREE.Group();
+scene.add(showcaseGroup);
+const showcaseBots = [
+  new Enemy(showcaseGroup, new THREE.Vector3(0, 0, 0), { type: 'soldado', showcase: true }),
+  new Enemy(showcaseGroup, new THREE.Vector3(-1.45, 0, -0.5), { type: 'explorador', showcase: true }),
+  new Enemy(showcaseGroup, new THREE.Vector3(1.55, 0, -0.6), { type: 'pesado', showcase: true }),
+];
+showcaseBots[0].root.rotation.y = Math.PI;
+showcaseBots[1].root.rotation.y = Math.PI - 0.25;
+showcaseBots[2].root.rotation.y = Math.PI + 0.25;
 
 // Retícula de detección de piso (AR)
 const reticle = new THREE.Mesh(
@@ -56,6 +93,34 @@ reticle.matrixAutoUpdate = false;
 reticle.visible = false;
 scene.add(reticle);
 
+// Trayectoria de previsualización de granada
+const TRAJ_STEPS = 40;
+const trajPos = new Float32Array(TRAJ_STEPS * 3);
+const trajGeo = new THREE.BufferGeometry();
+trajGeo.setAttribute('position', new THREE.BufferAttribute(trajPos, 3).setUsage(THREE.DynamicDrawUsage));
+const trajPoints = new THREE.Points(trajGeo, new THREE.PointsMaterial({
+  size: 0.08,
+  color: 0xffd23f,
+  transparent: true,
+  opacity: 0.85,
+  depthWrite: false,
+  sizeAttenuation: true,
+  map: glowTexture('255,255,255'),
+}));
+trajPoints.frustumCulled = false;
+trajPoints.visible = false;
+scene.add(trajPoints);
+
+const trajRing = new THREE.Mesh(
+  new THREE.RingGeometry(0.92, 1.0, 48).rotateX(-Math.PI / 2),
+  new THREE.MeshBasicMaterial({
+    color: 0xffd23f, transparent: true, opacity: 0.35,
+    blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, toneMapped: false,
+  })
+);
+trajRing.visible = false;
+scene.add(trajRing);
+
 // ---------------------------------------------------------------- Estado
 const state = {
   mode: 'camera',
@@ -65,19 +130,32 @@ const state = {
   hp: 100, score: 0, wave: 0, kills: 0, headshots: 0, shots: 0, hits: 0,
   ammo: 0, cooldown: 0, reloading: 0, triggerHeld: false,
   enemies: [],
+  pickups: [],
+  grenadesLive: [],
+  grenades: 1,
+  aimingGrenade: false,
+  streak: 0, streakTimer: 0, bestStreak: 0, mult: 1,
+  gaze: { target: null, t: 0 },
+  firstGrenadeShown: false,
+  bossSpawnedThisWave: false,
   spawnQueue: 0, spawnTimer: 0, waveDelay: 0,
   floorY: null, floorPoints: [],
   scanTimer: 0,
 };
 
-let weapon = null;           // { id, stats, group, muzzle, flash }
+let weapon = null;
 const weaponRig = new THREE.Group();
 camera.add(weaponRig);
-const recoil = { kick: 0, reloadDip: 0 };
+const recoil = { kick: 0, reloadDip: 0, pumpT: 0, swayX: 0, swayY: 0, prevYaw: 0, prevPitch: 0 };
 
 let xrSession = null;
 let hitTestSource = null;
 let cameraStream = null;
+let heartbeatTimer = 0;
+
+function currentFloorY() {
+  return state.mode === 'ar' ? (state.floorY ?? camera.position.y - 1.4) : 0;
+}
 
 // ---------------------------------------------------------------- Menú
 const previewCanvases = {};
@@ -132,23 +210,29 @@ ui.start.addEventListener('click', async () => {
 
 // ---------------------------------------------------------------- Modo cámara + giroscopio
 async function startCameraMode() {
-  // iOS pide el permiso del giroscopio dentro del toque, por eso va primero
   await requestOrientationPermission();
+  const noCam = new URLSearchParams(location.search).has('nocam');
   let camOk = false;
-  try {
-    cameraStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
-      audio: false,
-    });
-    ui.video.srcObject = cameraStream;
-    await ui.video.play();
-    ui.video.classList.add('on');
-    camOk = true;
-  } catch (e) {
-    console.warn('Sin cámara', e);
+  if (!noCam) {
+    try {
+      cameraStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      });
+      ui.video.srcObject = cameraStream;
+      await ui.video.play();
+      ui.video.classList.add('on');
+      camOk = true;
+    } catch (e) {
+      console.warn('Sin cámara', e);
+    }
   }
-  ui.noCamBg.hidden = camOk;
-  testGrid.visible = !camOk;
+  ui.noCamBg.hidden = true;
+  arena.visible = !camOk;
+  scene.fog = !camOk ? arena.userData.fog : null;
+  shadowCatcher.visible = camOk;
+  shadowCatcher.position.y = 0;
+  showcaseGroup.visible = false;
 
   resetProjection();
   camera.position.set(0, 1.6, 0);
@@ -159,7 +243,7 @@ async function startCameraMode() {
   ui.menu.hidden = true;
   ui.hud.hidden = false;
   newGame();
-  if (!camOk) showBanner('Modo de prueba sin cámara', 'Arrastrá para mirar · clic o espacio para disparar · R recarga', 3500);
+  if (!camOk) showBanner('Modo de prueba sin cámara', 'Arrastrá para mirar · clic/espacio dispara · G granada · R recarga', 3500);
 }
 
 // ---------------------------------------------------------------- Modo WebXR AR (Android)
@@ -167,6 +251,11 @@ async function startAR() {
   ui.menu.hidden = true;
   ui.hud.hidden = false;
   document.body.classList.add('xr');
+  arena.visible = false;
+  scene.fog = null;
+  shadowCatcher.visible = false;
+  showcaseGroup.visible = false;
+
   const session = await navigator.xr.requestSession('immersive-ar', {
     requiredFeatures: ['hit-test'],
     optionalFeatures: ['dom-overlay'],
@@ -194,7 +283,6 @@ async function startAR() {
   newGame();
 }
 
-// Los botones del HUD no deben contar como disparo en AR
 ui.hud.addEventListener('beforexrselect', (e) => {
   if (e.target.closest('button, .overlay')) e.preventDefault();
 });
@@ -212,9 +300,12 @@ function handleHitTest(frame) {
   const p = new THREE.Vector3(), q = new THREE.Quaternion(), s = new THREE.Vector3();
   reticle.matrix.decompose(p, q, s);
   const up = new THREE.Vector3(0, 1, 0).applyQuaternion(q);
-  // Solo superficies horizontales bastante más abajo que el celular (el piso)
   if (up.y < 0.85 || p.y > camera.position.y - 0.6) return;
   if (state.floorY === null || p.y < state.floorY - 0.05) state.floorY = p.y;
+  if (state.floorY !== null) {
+    shadowCatcher.visible = true;
+    shadowCatcher.position.y = state.floorY;
+  }
   if (Math.abs(p.y - state.floorY) > 0.12) return;
   if (state.floorPoints.every(fp => fp.distanceToSquared(p) > 0.25 * 0.25)) {
     state.floorPoints.push(p.clone());
@@ -226,12 +317,18 @@ function handleHitTest(frame) {
 function equipWeapon(id) {
   if (weapon) weaponRig.remove(weapon.group);
   const stats = WEAPONS[id];
-  const { group, muzzle } = buildWeaponModel(id);
+  const { group, muzzle, slide, pump, ejectPort } = buildWeaponModel(id, true);
   weaponRig.add(group);
-  weapon = { id, stats, group, muzzle, flash: fx.createMuzzleFlash(muzzle) };
+  weapon = {
+    id, stats, group, muzzle, slide, pump, ejectPort,
+    slideBaseZ: slide ? slide.position.z : 0,
+    pumpBaseZ: pump ? pump.position.z : 0,
+    flash: fx.createMuzzleFlash(muzzle),
+  };
   state.ammo = stats.mag;
   ui.weaponName.textContent = stats.name;
   ui.mag.textContent = stats.mag;
+  ui.ammoPips.innerHTML = '<i></i>'.repeat(stats.mag);
   layoutWeapon();
 }
 
@@ -243,11 +340,30 @@ function layoutWeapon() {
   weaponRig.scale.setScalar(0.62);
 }
 
-function newGame() {
+function clearEntities() {
   for (const e of state.enemies) e.dispose();
+  for (const p of state.pickups) p.dispose();
+  for (const g of state.grenadesLive) g.dispose();
+  state.enemies = [];
+  state.pickups = [];
+  state.grenadesLive = [];
+  state.gaze = { target: null, t: 0 };
+  state.aimingGrenade = false;
+  trajPoints.visible = false;
+  trajRing.visible = false;
+  ui.gazeRing.classList.remove('show');
+  ui.grenadeBtn.classList.remove('aiming');
+  ui.killfeed.innerHTML = '';
+  document.body.classList.remove('low-hp');
+}
+
+function newGame() {
+  clearEntities();
   Object.assign(state, {
     running: true, hp: 100, score: 0, wave: 0, kills: 0, headshots: 0, shots: 0, hits: 0,
-    cooldown: 0, reloading: 0, triggerHeld: false, enemies: [],
+    cooldown: 0, reloading: 0, triggerHeld: false,
+    grenades: 1, streak: 0, streakTimer: 0, bestStreak: 0, mult: 1,
+    firstGrenadeShown: false, bossSpawnedThisWave: false,
     spawnQueue: 0, spawnTimer: 0, waveDelay: 1.2,
   });
   equipWeapon(state.weaponId);
@@ -266,10 +382,14 @@ function newGame() {
 
 function nextWave() {
   state.wave++;
+  state.bossSpawnedThisWave = false;
   state.spawnQueue = Math.min(2 + state.wave, 12);
   state.spawnTimer = 0.3;
   showBanner(`OLEADA ${state.wave}`, state.wave === 1 ? 'Apuntá con la mira y disparale a los bots. La cabeza hace más daño.' : '', 2200);
   sfx.wave();
+  if (state.wave >= 2) {
+    spawnPickup('grenade');
+  }
   updateHUD();
 }
 
@@ -283,37 +403,99 @@ function cameraYaw() {
   return Math.atan2(-camDir.x, -camDir.z);
 }
 
-function spawnEnemy() {
+function findSpawnPos(minD, maxD, spread = 1.2) {
   camera.getWorldPosition(camPos);
-  const n = state.wave;
-  const alive = state.enemies.filter(e => e.alive).length;
-  const firstOfWave = alive === 0;
-  let pos = null;
-
   if (state.mode === 'ar') {
-    // Preferir puntos reales del piso que el celular ya vio
     const candidates = state.floorPoints.filter(p => {
-      const dx = p.x - camPos.x, dz = p.z - camPos.z;
-      const d = Math.hypot(dx, dz);
-      return d > 2 && d < 7;
+      const d = Math.hypot(p.x - camPos.x, p.z - camPos.z);
+      return d > minD * 0.6 && d < maxD;
     });
-    if (candidates.length) pos = candidates[Math.floor(Math.random() * candidates.length)].clone();
+    if (candidates.length) return candidates[Math.floor(Math.random() * candidates.length)].clone();
   }
-  if (!pos) {
-    const spread = firstOfWave ? 0.35 : 1.2;
-    const yaw = cameraYaw() + (Math.random() * 2 - 1) * spread;
-    const d = state.mode === 'ar' ? 3 + Math.random() * 2.5 : 6 + Math.random() * 4;
-    pos = new THREE.Vector3(camPos.x - Math.sin(yaw) * d, 0, camPos.z - Math.cos(yaw) * d);
-    pos.y = state.mode === 'ar' ? (state.floorY ?? camPos.y - 1.4) : 0;
+  const yaw = cameraYaw() + (Math.random() * 2 - 1) * spread;
+  const d = minD + Math.random() * (maxD - minD);
+  return new THREE.Vector3(camPos.x - Math.sin(yaw) * d, currentFloorY(), camPos.z - Math.cos(yaw) * d);
+}
+
+function spawnEnemy(typeOverride = null, bossOverride = false) {
+  const n = state.wave;
+  const aliveList = state.enemies.filter(e => e.alive);
+  const firstOfWave = aliveList.length === 0;
+
+  let type = typeOverride || 'soldado';
+  let boss = bossOverride;
+  if (!typeOverride && !bossOverride) {
+    if (n > 0 && n % 5 === 0 && !state.bossSpawnedThisWave) {
+      type = 'jefe';
+      boss = true;
+      state.bossSpawnedThisWave = true;
+    } else if (n >= 4 && Math.random() < 0.15 && !aliveList.some(e => e.typeKey === 'pesado')) {
+      type = 'pesado';
+    } else if (n >= 3 && Math.random() < 0.3) {
+      type = 'explorador';
+    }
   }
+
+  const pos = findSpawnPos(
+    state.mode === 'ar' ? 2.5 : 6,
+    state.mode === 'ar' ? 5.5 : 10,
+    firstOfWave ? 0.35 : 1.2
+  );
 
   const enemy = new Enemy(scene, pos, {
+    type,
+    boss,
     stopDist: state.mode === 'ar' ? 1.8 + Math.random() * 1.2 : 3.5 + Math.random() * 2,
     speed: (state.mode === 'ar' ? 0.45 : 0.8) + n * 0.04,
     damage: 8 + Math.min(n, 10),
     aimTime: Math.max(0.75, 1.5 - n * 0.07),
   });
   state.enemies.push(enemy);
+  fx.spawnBeam(pos, ENEMY_TYPES[type].emissive);
+  sfx.spawn();
+
+  if (boss) {
+    showBanner('¡JEFE!', 'Blindaje pesado y ráfagas de 5 tiros', 2600, true);
+    sfx.boss();
+  }
+  return enemy;
+}
+
+function spawnPickup(kind = 'grenade', pos = null) {
+  const aliveCount = state.pickups.filter(p => p.alive).length;
+  if (aliveCount >= 4) return null;
+
+  const p = pos ? pos.clone() : findSpawnPos(
+    state.mode === 'ar' ? 1.5 : 3.0,
+    state.mode === 'ar' ? 3.5 : 6.0,
+    0.6
+  );
+  p.y = currentFloorY();
+
+  const pickup = new Pickup(scene, p, kind);
+  state.pickups.push(pickup);
+  if (kind === 'grenade' && !state.firstGrenadeShown) {
+    state.firstGrenadeShown = true;
+    showBanner('¡Granada en el piso!', 'Mirala para agarrarla · disparale para que explote', 3000);
+  }
+  return pickup;
+}
+
+function collectPickup(pickup) {
+  if (!pickup || !pickup.alive) return;
+  pickup.collect();
+  const sp = toScreen(pickup.root.position.clone().setY(pickup.root.position.y + 0.35));
+  if (pickup.kind === 'grenade') {
+    state.grenades = Math.min(3, state.grenades + 1);
+    sfx.pickup();
+    flashText(sp.x, sp.y, '+1 GRANADA', 'head');
+  } else {
+    state.hp = Math.min(100, state.hp + 35);
+    sfx.heal();
+    restartAnim(ui.healFlash, 'show');
+    flashText(sp.x, sp.y, '+35 VIDA', 'heal');
+  }
+  updateHUD();
 }
 
 function updateWaves(dt) {
@@ -329,11 +511,194 @@ function updateWaves(dt) {
   } else if (alive === 0) {
     state.waveDelay -= dt;
     if (state.waveDelay <= 0) {
-      if (state.wave > 0) { state.score += 250; flashText(window.innerWidth / 2, window.innerHeight * 0.36, '+250 oleada', 'head'); }
+      if (state.wave > 0) {
+        state.score += 250;
+        flashText(window.innerWidth / 2, window.innerHeight * 0.36, '+250 oleada', 'head');
+      }
       nextWave();
       state.waveDelay = 2.5;
     }
   }
+}
+
+// ---------------------------------------------------------------- Combate y granadas
+function addKillFeed(text, head = false) {
+  const d = document.createElement('div');
+  d.className = 'kf-item' + (head ? ' head' : '');
+  d.textContent = text;
+  ui.killfeed.prepend(d);
+  while (ui.killfeed.children.length > 4) ui.killfeed.lastElementChild.remove();
+  setTimeout(() => d.remove(), 3000);
+}
+
+function registerHit(enemy, dmg, head = false, point = null, impulseDir = null, boom = false) {
+  if (!enemy.alive) return false;
+  state.hits++;
+  const killed = enemy.hit(dmg, impulseDir, head);
+  state.score += head ? 25 : 10;
+
+  if (point) {
+    const sp = toScreen(point);
+    const label = boom ? `¡BOOM! ${dmg}` : (head ? '¡CABEZA! ' : '') + dmg;
+    flashText(sp.x, sp.y, label, head || boom ? 'head' : '');
+  }
+
+  if (killed) {
+    state.kills++;
+    state.streak = state.streakTimer > 0 ? state.streak + 1 : 1;
+    state.streakTimer = 3.0;
+    state.bestStreak = Math.max(state.bestStreak, state.streak);
+    state.mult = state.streak >= 4 ? 2.5 : state.streak === 3 ? 2 : state.streak === 2 ? 1.5 : 1;
+
+    const base = boom ? 150 : 100 + (head ? 50 : 0);
+    state.score += Math.round(base * state.mult);
+
+    if (state.streak >= 2) {
+      const titles = { 2: 'DOBLE ×1.5', 3: 'TRIPLE ×2' };
+      ui.streak.textContent = titles[state.streak] || '¡IMPARABLE! ×2.5';
+      restartAnim(ui.streak, 'show');
+      sfx.streak();
+    }
+
+    const multTxt = state.mult > 1 ? ` ×${state.mult}` : '';
+    const how = boom ? 'EXPLOSIÓN' : head ? 'CABEZA' : 'BAJA';
+    addKillFeed(`${enemy.cfg.name} · ${how}${multTxt}`, head || boom);
+
+    sfx.kill();
+    vibrate([20, 30, 40]);
+
+    // Drops en el piso
+    const dropPos = enemy.root.position.clone();
+    dropPos.y = currentFloorY();
+    const granChance = enemy.isBoss ? 1.0 : enemy.typeKey === 'pesado' ? 0.6 : 0.18;
+    if (Math.random() < granChance) spawnPickup('grenade', dropPos);
+    else if (Math.random() < 0.12) spawnPickup('medkit', dropPos);
+  }
+  return killed;
+}
+
+function explodeAt(pos, radius = null) {
+  const rad = radius ?? (state.mode === 'ar' ? 2.2 : 3.5);
+  const floorY = currentFloorY();
+  fx.explosion(pos, rad, floorY);
+
+  camera.getWorldPosition(camPos);
+  const dCam = camPos.distanceTo(pos);
+  fx.shake = Math.max(fx.shake, THREE.MathUtils.clamp(1 - dCam / (rad * 3), 0.2, 1.0));
+  sfx.explosion();
+  vibrate([60, 40, 120]);
+
+  for (const enemy of state.enemies) {
+    if (!enemy.alive) continue;
+    const center = enemy.root.position.clone().setY(enemy.root.position.y + 0.9 * enemy.scale);
+    const d = center.distanceTo(pos);
+    if (d < rad) {
+      const dmg = Math.round(60 + 160 * (1 - d / rad));
+      const dir = center.sub(pos).normalize();
+      registerHit(enemy, dmg, false, enemy.root.position.clone().setY(enemy.root.position.y + 1.2), dir, true);
+    }
+  }
+
+  // Reacción en cadena con granadas del piso
+  for (const p of state.pickups) {
+    if (p.alive && p.kind === 'grenade' && p.root.position.distanceTo(pos) < rad) {
+      p.alive = false;
+      const chainPos = p.root.position.clone();
+      setTimeout(() => {
+        p.dispose();
+        explodeAt(chainPos, rad);
+      }, 150);
+    }
+  }
+
+  // Daño al jugador si está muy cerca
+  if (state.phase === 'play' && dCam < rad * 0.9) {
+    const selfDmg = Math.round(35 * (1 - dCam / (rad * 0.9)));
+    if (selfDmg > 0) {
+      state.hp = Math.max(0, state.hp - selfDmg);
+      sfx.hurt();
+      restartAnim(ui.vignette, 'hit', 60);
+      if (state.hp <= 0) gameOver();
+    }
+  }
+  updateHUD();
+}
+
+function grenadeThrowParams() {
+  camera.updateMatrixWorld(true);
+  camera.getWorldPosition(camPos);
+  camera.getWorldDirection(camDir);
+  const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
+  const up = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1);
+
+  const start = camPos.clone().addScaledVector(right, 0.15).addScaledVector(up, -0.1).addScaledVector(camDir, 0.3);
+  const speed = state.mode === 'ar' ? 5.5 : 11.0;
+  const vel = camDir.clone().multiplyScalar(speed).addScaledVector(up, 2.5);
+  return { start, vel };
+}
+
+function updateGrenadeTrajectory() {
+  if (!state.aimingGrenade || state.phase !== 'play') {
+    trajPoints.visible = false;
+    trajRing.visible = false;
+    return;
+  }
+  const { start, vel } = grenadeThrowParams();
+  const floorY = currentFloorY();
+  const p = start.clone();
+  const v = vel.clone();
+  const dtStep = 0.05;
+  let count = 0;
+  let hitFloor = false;
+
+  for (let i = 0; i < TRAJ_STEPS; i++) {
+    trajPos[i * 3] = p.x;
+    trajPos[i * 3 + 1] = p.y;
+    trajPos[i * 3 + 2] = p.z;
+    count++;
+    v.y -= 9.8 * dtStep;
+    p.addScaledVector(v, dtStep);
+    if (p.y <= floorY + 0.05) {
+      p.y = floorY + 0.03;
+      hitFloor = true;
+      break;
+    }
+  }
+  trajGeo.setDrawRange(0, count);
+  trajGeo.attributes.position.needsUpdate = true;
+  trajPoints.visible = true;
+
+  if (hitFloor) {
+    const rad = state.mode === 'ar' ? 2.2 : 3.5;
+    trajRing.position.set(p.x, floorY + 0.02, p.z);
+    trajRing.scale.setScalar(rad);
+    trajRing.visible = true;
+  } else {
+    trajRing.visible = false;
+  }
+}
+
+function startAimGrenade() {
+  if (state.phase !== 'play' || state.grenades <= 0 || state.aimingGrenade) return;
+  state.aimingGrenade = true;
+  ui.grenadeBtn.classList.add('aiming');
+  sfx.pin();
+}
+
+function throwGrenade() {
+  if (state.phase !== 'play' || state.grenades <= 0) return null;
+  state.aimingGrenade = false;
+  ui.grenadeBtn.classList.remove('aiming');
+  trajPoints.visible = false;
+  trajRing.visible = false;
+
+  state.grenades--;
+  const { start, vel } = grenadeThrowParams();
+  const g = new Grenade(scene, start, vel, currentFloorY(), 1.6, (pos) => explodeAt(pos));
+  state.grenadesLive.push(g);
+  sfx.throw();
+  updateHUD();
+  return g;
 }
 
 // ---------------------------------------------------------------- Disparo
@@ -353,8 +718,9 @@ function tryFire() {
   const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
   const up = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1);
   const muzzlePos = weapon.muzzle.getWorldPosition(new THREE.Vector3());
-  const targets = hitTargets();
-  const results = new Map(); // enemigo -> { dmg, head, point }
+  const targets = hitTargets(true);
+  const results = new Map();
+  const floorY = currentFloorY();
 
   for (let i = 0; i < w.pellets; i++) {
     const dir = camDir.clone()
@@ -365,35 +731,39 @@ function tryFire() {
     raycaster.far = 60;
     const hit = raycaster.intersectObjects(targets, false)[0];
     if (hit) {
-      const { enemy, part } = hit.object.userData;
-      const dmg = w.damage[part];
-      const r = results.get(enemy) || { dmg: 0, head: false, point: hit.point };
-      r.dmg += dmg;
-      r.head = r.head || part === 'head';
-      results.set(enemy, r);
-      fx.tracer(muzzlePos, hit.point);
-      fx.impact(hit.point, part === 'head' ? 0xff4040 : 0xffd080);
+      const { enemy, part, pickup } = hit.object.userData;
+      if (pickup && pickup.alive && pickup.kind === 'grenade') {
+        const boomPos = pickup.root.position.clone();
+        pickup.dispose();
+        fx.tracer(muzzlePos, hit.point);
+        explodeAt(boomPos);
+        break;
+      }
+      if (enemy) {
+        const dmg = w.damage[part];
+        const r = results.get(enemy) || { dmg: 0, head: false, point: hit.point, dir };
+        r.dmg += dmg;
+        r.head = r.head || part === 'head';
+        results.set(enemy, r);
+        fx.tracer(muzzlePos, hit.point);
+        fx.impact(hit.point, part === 'head' ? 0xff4040 : 0xffd080);
+      }
     } else {
       fx.tracer(muzzlePos, tmpV.copy(camPos).addScaledVector(dir, 25));
+      if (dir.y < -0.01) {
+        const t = (floorY - camPos.y) / dir.y;
+        if (t > 0.5 && t < 40) {
+          fx.groundImpact(tmpV2.copy(camPos).addScaledVector(dir, t));
+        }
+      }
     }
   }
 
   let anyHead = false;
   for (const [enemy, r] of results) {
     if (!enemy.alive) continue;
-    state.hits++;
-    const killed = enemy.hit(r.dmg);
+    registerHit(enemy, r.dmg, r.head, r.point, r.dir, false);
     anyHead = anyHead || r.head;
-    state.score += r.head ? 25 : 10;
-    const sp = toScreen(r.point);
-    flashText(sp.x, sp.y, (r.head ? '¡CABEZA! ' : '') + r.dmg, r.head ? 'head' : '');
-    if (killed) {
-      state.kills++;
-      state.score += 100;
-      if (r.head) { state.headshots++; state.score += 50; }
-      sfx.kill();
-      vibrate([20, 30, 40]);
-    }
   }
   if (results.size) {
     anyHead ? sfx.headshot() : sfx.hit();
@@ -403,16 +773,37 @@ function tryFire() {
 
   sfx[w.sound]();
   vibrate(w.pellets > 1 ? 40 : 15);
-  fx.showMuzzleFlash(weapon.flash, w.pellets > 1 ? 0.2 : 0.12);
+  fx.showMuzzleFlash(weapon.flash, w.pellets > 1 ? 0.22 : 0.14);
+  fx.shake = Math.max(fx.shake, w.pellets > 1 ? 0.25 : 0.08);
   recoil.kick = Math.min(recoil.kick + w.recoil, 0.25);
+
+  if (weapon.id === 'escopeta') {
+    recoil.pumpT = 0.35;
+    setTimeout(() => { if (weapon?.id === 'escopeta') ejectShell(right, up, 0xcc2222); }, 220);
+  } else {
+    ejectShell(right, up, 0xc9a14a);
+  }
+
   restartAnim(ui.crosshair, 'kick', 90);
   if (state.ammo === 0) setTimeout(() => { if (state.ammo === 0 && state.reloading <= 0) startReload(); }, 250);
   updateHUD();
 }
 
-function hitTargets() {
+function ejectShell(right, up, color) {
+  if (!weapon?.ejectPort) return;
+  const pos = weapon.ejectPort.getWorldPosition(new THREE.Vector3());
+  const vel = right.clone().multiplyScalar(1.4 + Math.random() * 0.5)
+    .addScaledVector(up, 1.1 + Math.random() * 0.4)
+    .add(new THREE.Vector3((Math.random() - 0.5) * 0.3, 0, (Math.random() - 0.5) * 0.3));
+  fx.shell(pos, vel, color, currentFloorY());
+}
+
+function hitTargets(includeGrenadePickups = false) {
   const list = [];
   for (const e of state.enemies) if (e.alive) list.push(...e.hitMeshes);
+  if (includeGrenadePickups) {
+    for (const p of state.pickups) if (p.alive && p.kind === 'grenade') list.push(p.hitMesh);
+  }
   return list;
 }
 
@@ -424,11 +815,23 @@ function startReload() {
 }
 
 // ---------------------------------------------------------------- Daño al jugador
+const invCam = new THREE.Matrix4();
+function showDamageDirection(worldPos) {
+  invCam.copy(camera.matrixWorld).invert();
+  tmpV.copy(worldPos).applyMatrix4(invCam);
+  const ang = Math.atan2(tmpV.x, -tmpV.z);
+  ui.dmgDir.style.transform = `rotate(${ang}rad)`;
+  restartAnim(ui.dmgDir, 'show');
+}
+
 const enemyCtx = {
   playerPos: new THREE.Vector3(),
   dodgeable: false,
+  camera,
+  fx,
+  floorY: 0,
   onAimStart() { sfx.laserCharge(); },
-  onFire(enemy, didHit) {
+  onFire(enemy, didHit, factor = 1) {
     if (state.phase !== 'play') return;
     sfx.enemyShot();
     const from = enemy.gunTip.getWorldPosition(new THREE.Vector3());
@@ -438,12 +841,14 @@ const enemyCtx = {
       const side = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
       to.addScaledVector(side, Math.random() < 0.5 ? -0.6 : 0.6);
     }
-    fx.tracer(from, to, 0xff5050);
+    fx.tracer(from, to, 0xff5050, 0.012);
     if (didHit) {
-      state.hp = Math.max(0, state.hp - enemy.damage);
+      const dmg = Math.max(1, Math.round(enemy.damage * factor));
+      state.hp = Math.max(0, state.hp - dmg);
       sfx.hurt();
       vibrate(120);
       restartAnim(ui.vignette, 'hit', 60);
+      showDamageDirection(enemy.root.position);
       if (state.hp <= 0) gameOver();
     } else {
       sfx.whizz();
@@ -455,11 +860,15 @@ const enemyCtx = {
 function gameOver() {
   state.phase = 'over';
   state.triggerHeld = false;
-  for (const e of state.enemies) { e.laser.visible = false; }
+  state.aimingGrenade = false;
+  trajPoints.visible = false;
+  trajRing.visible = false;
+  for (const e of state.enemies) { e.laser.visible = false; e.laserGlow.visible = false; }
   const acc = state.shots ? Math.round((state.hits / state.shots) * 100) : 0;
   ui.goWave.textContent = state.wave;
   ui.goScore.textContent = state.score;
   ui.goDetail.textContent = `${state.kills} bots eliminados · ${state.headshots} a la cabeza · ${acc}% de precisión`;
+  ui.goStreak.textContent = state.bestStreak >= 2 ? `Mejor racha: ${state.bestStreak} seguidos` : '';
   ui.gameover.hidden = false;
   showBanner('', '', 0);
   vibrate([200, 100, 200]);
@@ -470,16 +879,27 @@ function updateHUD() {
   ui.hpValue.textContent = state.hp;
   ui.hpFill.style.width = state.hp + '%';
   ui.hpFill.classList.toggle('low', state.hp <= 30);
+  document.body.classList.toggle('low-hp', state.running && state.phase === 'play' && state.hp > 0 && state.hp <= 30);
+
   ui.wave.textContent = Math.max(1, state.wave);
   ui.score.textContent = state.score;
   ui.ammo.textContent = state.reloading > 0 ? '…' : state.ammo;
   ui.ammo.parentElement.parentElement.classList.toggle('empty', state.ammo === 0);
+
+  const pips = ui.ammoPips.children;
+  for (let i = 0; i < pips.length; i++) {
+    pips[i].classList.toggle('spent', i >= state.ammo);
+  }
+
+  ui.grenadeCount.textContent = state.grenades;
+  ui.grenadeBtn.classList.toggle('empty', state.grenades <= 0);
 }
 
 let bannerTimer = null;
-function showBanner(title, sub = '', ms = 2000) {
+function showBanner(title, sub = '', ms = 2000, isBoss = false) {
   ui.banner.innerHTML = title ? `${title}${sub ? `<small>${sub}</small>` : ''}` : '';
   ui.banner.classList.toggle('show', !!title);
+  ui.banner.classList.toggle('boss', !!isBoss);
   clearTimeout(bannerTimer);
   if (title && ms > 0) bannerTimer = setTimeout(() => ui.banner.classList.remove('show'), ms);
 }
@@ -506,9 +926,7 @@ function toScreen(p) {
   return { x: (v.x + 1) / 2 * window.innerWidth, y: (1 - v.y) / 2 * window.innerHeight };
 }
 
-// Flechas en el borde que señalan enemigos fuera de la vista
 const indicatorPool = [];
-const invCam = new THREE.Matrix4();
 function updateIndicators() {
   const alive = state.phase === 'play' ? state.enemies.filter(e => e.alive) : [];
   while (indicatorPool.length < alive.length) {
@@ -550,12 +968,26 @@ ui.fire.addEventListener('pointerdown', (e) => {
 for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) {
   ui.fire.addEventListener(ev, () => { state.triggerHeld = false; ui.fire.classList.remove('pressed'); });
 }
+
+ui.grenadeBtn.addEventListener('pointerdown', (e) => {
+  e.stopPropagation();
+  initAudio();
+  startAimGrenade();
+});
+ui.grenadeBtn.addEventListener('pointerup', (e) => {
+  e.stopPropagation();
+  if (state.aimingGrenade) throwGrenade();
+});
+ui.grenadeBtn.addEventListener('pointercancel', () => {
+  state.aimingGrenade = false;
+  ui.grenadeBtn.classList.remove('aiming');
+});
+
 ui.reload.addEventListener('click', () => startReload());
 ui.exit.addEventListener('click', () => exitToMenu());
 ui.retry.addEventListener('click', () => newGame());
 ui.backMenu.addEventListener('click', () => exitToMenu());
 
-// Tocar la pantalla (sin arrastrar) también dispara en modo cámara
 let downAt = 0;
 renderer.domElement.addEventListener('pointerdown', () => { downAt = performance.now(); });
 renderer.domElement.addEventListener('pointerup', () => {
@@ -567,20 +999,26 @@ window.addEventListener('keydown', (e) => {
   if (ui.hud.hidden) return;
   if (e.code === 'Space') { e.preventDefault(); if (!state.triggerHeld) { state.triggerHeld = true; tryFire(); } }
   if (e.code === 'KeyR') startReload();
+  if (e.code === 'KeyG' && !e.repeat) startAimGrenade();
 });
-window.addEventListener('keyup', (e) => { if (e.code === 'Space') state.triggerHeld = false; });
+window.addEventListener('keyup', (e) => {
+  if (e.code === 'Space') state.triggerHeld = false;
+  if (e.code === 'KeyG' && state.aimingGrenade) throwGrenade();
+});
 
 function exitToMenu() {
   state.running = false;
   state.phase = 'idle';
   state.triggerHeld = false;
-  for (const e of state.enemies) e.dispose();
-  state.enemies = [];
+  clearEntities();
   if (xrSession) { const s = xrSession; xrSession = null; s.end().catch(() => {}); }
   if (cameraStream) { cameraStream.getTracks().forEach(t => t.stop()); cameraStream = null; }
   ui.video.classList.remove('on');
   ui.noCamBg.hidden = true;
-  testGrid.visible = false;
+  arena.visible = true;
+  scene.fog = arena.userData.fog;
+  shadowCatcher.visible = false;
+  showcaseGroup.visible = true;
   look.stop();
   showBanner('', '', 0);
   ui.gameover.hidden = true;
@@ -601,25 +1039,46 @@ window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
+  fx.setScale(window.innerHeight * renderer.getPixelRatio());
   layoutWeapon();
 });
 
 // ---------------------------------------------------------------- Bucle principal
 let onTargetCheck = 0;
+let gazeAccDt = 0;
+const prevCamPos = new THREE.Vector3();
+
 function loop(time, frame) {
   const dt = Math.min(clock.getDelta(), 0.05);
+  const tSec = time * 0.001;
 
-  if (renderer.xr.isPresenting) {
+  if (state.phase === 'idle' && !renderer.xr.isPresenting) {
+    const orbitAng = Math.sin(tSec * 0.25) * 0.55;
+    camera.position.set(Math.sin(orbitAng) * 4.2, 1.5, Math.cos(orbitAng) * 4.2);
+    camera.lookAt(0, 1.05, 0);
+    for (const b of showcaseBots) b.idle(dt, tSec);
+  } else if (renderer.xr.isPresenting) {
     renderer.xr.updateCamera(camera);
     handleHitTest(frame);
   } else {
     look.update();
+    if (fx.shake > 0.001) {
+      camera.rotateX((Math.random() - 0.5) * 0.04 * fx.shake);
+      camera.rotateY((Math.random() - 0.5) * 0.04 * fx.shake);
+    }
   }
   camera.updateMatrixWorld(true);
 
+  // Sol sigue la posición de la cámara para mantener nítidas las sombras
+  camera.getWorldPosition(camPos);
+  const fY = currentFloorY();
+  sun.target.position.set(camPos.x, fY, camPos.z);
+  sun.position.set(camPos.x + 4, fY + 10, camPos.z + 3);
+
   if (state.running) {
-    camera.getWorldPosition(enemyCtx.playerPos);
+    enemyCtx.playerPos.copy(camPos);
     enemyCtx.dodgeable = state.mode === 'ar';
+    enemyCtx.floorY = fY;
 
     if (state.phase === 'scan') {
       if (state.floorPoints.length >= 3) {
@@ -639,34 +1098,129 @@ function loop(time, frame) {
       }
       if (state.triggerHeld && weapon?.stats.auto) tryFire();
 
-      // Mira roja cuando apunta a un enemigo
-      if ((onTargetCheck += dt) > 0.08) {
+      // Racha
+      if (state.streakTimer > 0) {
+        state.streakTimer -= dt;
+        if (state.streakTimer <= 0) { state.streak = 0; state.mult = 1; }
+      }
+
+      // Latido con vida baja
+      if (state.hp > 0 && state.hp <= 30) {
+        heartbeatTimer -= dt;
+        if (heartbeatTimer <= 0) { sfx.heartbeat(); heartbeatTimer = 0.9; }
+      }
+
+      // Mira sobre enemigo o pickup (mirar para agarrar)
+      onTargetCheck += dt;
+      gazeAccDt += dt;
+      if (onTargetCheck > 0.08) {
+        const stepDt = gazeAccDt;
         onTargetCheck = 0;
-        camera.getWorldPosition(camPos);
+        gazeAccDt = 0;
         camera.getWorldDirection(camDir);
         raycaster.set(camPos, camDir);
-        ui.crosshair.classList.toggle('on-target', raycaster.intersectObjects(hitTargets(), false).length > 0);
+        raycaster.far = 60;
+        ui.crosshair.classList.toggle('on-target', raycaster.intersectObjects(hitTargets(false), false).length > 0);
+
+        const pickupMeshes = state.pickups.filter(p => p.alive).map(p => p.hitMesh);
+        const pHit = pickupMeshes.length ? raycaster.intersectObjects(pickupMeshes, false)[0] : null;
+        if (pHit && pHit.object.userData.pickup) {
+          const target = pHit.object.userData.pickup;
+          if (state.gaze.target === target) {
+            state.gaze.t += stepDt;
+          } else {
+            state.gaze.target = target;
+            state.gaze.t = stepDt;
+          }
+          const prog = Math.min(1, state.gaze.t / 0.6);
+          ui.gazeRing.style.setProperty('--p', prog.toFixed(3));
+          ui.gazeRing.classList.add('show');
+          if (state.gaze.t >= 0.6) {
+            collectPickup(target);
+            state.gaze = { target: null, t: 0 };
+            ui.gazeRing.classList.remove('show');
+          }
+        } else {
+          state.gaze = { target: null, t: 0 };
+          ui.gazeRing.classList.remove('show');
+        }
       }
+
+      // En AR se agarran pickups al caminar encima
+      if (state.mode === 'ar') {
+        for (const p of state.pickups) {
+          if (p.alive && Math.hypot(p.root.position.x - camPos.x, p.root.position.z - camPos.z) < 0.8) {
+            collectPickup(p);
+          }
+        }
+      }
+
+      updateGrenadeTrajectory();
     }
 
     for (const e of state.enemies) {
-      if (state.phase === 'over' && e.alive) continue; // congelados al perder
+      if (state.phase === 'over' && e.alive) continue;
       e.update(dt, enemyCtx);
     }
     state.enemies = state.enemies.filter(e => !e.removed);
+
+    for (const p of state.pickups) p.update(dt, camPos);
+    state.pickups = state.pickups.filter(p => !p.removed);
+
+    for (const g of state.grenadesLive) g.update(dt);
+    state.grenadesLive = state.grenadesLive.filter(g => !g.removed);
+
     updateIndicators();
   }
 
-  // Retroceso y animación de recarga del arma
+  // Retroceso, balanceo (sway), corredera y recarga del arma
   if (weapon) {
     recoil.kick *= Math.pow(0.0005, dt);
     const reloadT = state.reloading > 0 ? 1 : 0;
     recoil.reloadDip += (reloadT - recoil.reloadDip) * Math.min(1, dt * 10);
-    const bob = Math.sin(time * 0.002) * 0.003;
-    weapon.group.position.set(0, bob - recoil.reloadDip * 0.12, recoil.kick * 0.6);
-    weapon.group.rotation.set(recoil.kick * 2.2 - recoil.reloadDip * 0.6, 0, recoil.reloadDip * 0.5);
+
+    const curYaw = cameraYaw();
+    const curPitch = camera.rotation.x;
+    let dYaw = curYaw - recoil.prevYaw;
+    dYaw = Math.atan2(Math.sin(dYaw), Math.cos(dYaw));
+    const dPitch = curPitch - recoil.prevPitch;
+    recoil.prevYaw = curYaw;
+    recoil.prevPitch = curPitch;
+
+    const kSway = Math.min(1, dt * 10);
+    recoil.swayX += (THREE.MathUtils.clamp(-dYaw * 0.4, -0.02, 0.02) - recoil.swayX) * kSway;
+    recoil.swayY += (THREE.MathUtils.clamp(-dPitch * 0.4, -0.02, 0.02) - recoil.swayY) * kSway;
+
+    const moveSpeed = prevCamPos.distanceTo(camPos) / Math.max(dt, 0.001);
+    const walkBob = state.mode === 'ar' ? Math.sin(tSec * 10) * Math.min(0.012, moveSpeed * 0.005) : 0;
+    const bob = Math.sin(time * 0.002) * 0.003 + walkBob;
+
+    const xrShakeX = renderer.xr.isPresenting ? (Math.random() - 0.5) * 0.02 * fx.shake : 0;
+    const xrShakeY = renderer.xr.isPresenting ? (Math.random() - 0.5) * 0.02 * fx.shake : 0;
+
+    weapon.group.position.set(
+      recoil.swayX + xrShakeX,
+      bob - recoil.reloadDip * 0.12 + recoil.swayY + xrShakeY,
+      recoil.kick * 0.6
+    );
+    weapon.group.rotation.set(
+      recoil.kick * 2.2 - recoil.reloadDip * 0.6,
+      recoil.swayX * 1.2,
+      recoil.reloadDip * 0.5 - recoil.swayX * 1.5
+    );
+
+    if (weapon.slide) {
+      weapon.slide.position.z = weapon.slideBaseZ + recoil.kick * 0.25;
+    }
+    if (weapon.pump && recoil.pumpT > 0) {
+      recoil.pumpT = Math.max(0, recoil.pumpT - dt);
+      const pPhase = Math.sin((1 - recoil.pumpT / 0.35) * Math.PI);
+      weapon.pump.position.z = weapon.pumpBaseZ + pPhase * 0.065;
+    }
+
     fx.updateMuzzleFlash(weapon.flash, dt);
   }
+  prevCamPos.copy(camPos);
   fx.update(dt);
 
   renderer.render(scene, camera);
@@ -674,4 +1228,7 @@ function loop(time, frame) {
 renderer.setAnimationLoop(loop);
 
 // Para pruebas automatizadas
-window.__game = { state, camera, scene, tryFire, newGame };
+window.__game = {
+  state, camera, scene, tryFire, newGame, fx,
+  spawnPickup, throwGrenade, spawnEnemy, collectPickup,
+};

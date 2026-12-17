@@ -10,8 +10,13 @@ export function initAudio() {
   ctx = new AC();
   master = ctx.createGain();
   master.gain.value = 0.8;
-  master.connect(ctx.destination);
-  noiseBuf = ctx.createBuffer(1, ctx.sampleRate * 1.0, ctx.sampleRate);
+  const comp = ctx.createDynamicsCompressor();
+  comp.threshold.value = -10;
+  comp.knee.value = 18;
+  comp.ratio.value = 8;
+  master.connect(comp).connect(ctx.destination);
+
+  noiseBuf = ctx.createBuffer(1, ctx.sampleRate * 1.5, ctx.sampleRate);
   const data = noiseBuf.getChannelData(0);
   for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
 }
@@ -27,7 +32,7 @@ function noiseBurst({ dur = 0.15, freq = 1500, q = 0.8, gain = 0.8, type = 'lowp
   g.gain.setValueAtTime(gain, t);
   g.gain.exponentialRampToValueAtTime(0.001, t + dur);
   src.connect(f).connect(g).connect(master);
-  src.start(t, Math.random() * 0.5);
+  src.start(t, Math.random() * 0.4);
   src.stop(t + dur + 0.02);
 }
 
@@ -63,6 +68,43 @@ export const sfx = {
   whizz() { noiseBurst({ dur: 0.25, freq: 4000, gain: 0.25, type: 'bandpass', q: 6 }); },
   hurt() { tone({ freq: 90, to: 40, dur: 0.25, gain: 0.9 }); noiseBurst({ dur: 0.1, freq: 600, gain: 0.5 }); },
   wave() { tone({ freq: 440, to: 440, dur: 0.12, gain: 0.25, type: 'square' }); tone({ freq: 660, to: 660, dur: 0.2, gain: 0.25, type: 'square', delay: 0.14 }); },
+  explosion() {
+    noiseBurst({ dur: 1.2, freq: 900, gain: 1.2 });
+    tone({ freq: 80, to: 25, dur: 0.8, gain: 1.0 });
+    noiseBurst({ dur: 0.18, freq: 3000, gain: 0.7, type: 'bandpass', q: 1.2 });
+  },
+  pin() {
+    tone({ freq: 1900, to: 1400, dur: 0.03, gain: 0.22, type: 'square' });
+    tone({ freq: 2400, to: 2100, dur: 0.04, gain: 0.22, type: 'square', delay: 0.05 });
+  },
+  throw() { noiseBurst({ dur: 0.14, freq: 1800, gain: 0.35, type: 'bandpass', q: 2 }); },
+  bounce() { tone({ freq: 600, to: 300, dur: 0.05, gain: 0.16, type: 'triangle' }); },
+  pickup() {
+    tone({ freq: 660, to: 660, dur: 0.08, gain: 0.22 });
+    tone({ freq: 880, to: 880, dur: 0.08, gain: 0.22, delay: 0.07 });
+    tone({ freq: 1320, to: 1320, dur: 0.14, gain: 0.24, delay: 0.14 });
+  },
+  heal() {
+    tone({ freq: 520, to: 520, dur: 0.1, gain: 0.2 });
+    tone({ freq: 660, to: 660, dur: 0.1, gain: 0.2, delay: 0.09 });
+    tone({ freq: 780, to: 780, dur: 0.18, gain: 0.22, delay: 0.18 });
+  },
+  spawn() {
+    tone({ freq: 200, to: 800, dur: 0.3, gain: 0.12, type: 'sawtooth' });
+    noiseBurst({ dur: 0.22, freq: 2400, gain: 0.18, type: 'highpass' });
+  },
+  boss() {
+    tone({ freq: 70, to: 55, dur: 0.35, gain: 0.4, type: 'square' });
+    tone({ freq: 65, to: 42, dur: 0.5, gain: 0.4, type: 'square', delay: 0.28 });
+  },
+  heartbeat() {
+    tone({ freq: 60, to: 42, dur: 0.09, gain: 0.35 });
+    tone({ freq: 58, to: 40, dur: 0.11, gain: 0.28, delay: 0.16 });
+  },
+  streak() {
+    tone({ freq: 700, to: 900, dur: 0.08, gain: 0.22, type: 'triangle' });
+    tone({ freq: 1050, to: 1350, dur: 0.12, gain: 0.22, type: 'triangle', delay: 0.07 });
+  },
 };
 
 export function vibrate(pattern) {
