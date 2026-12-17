@@ -355,7 +355,7 @@ body.low-hp #damage-vignette {
 .floater {
   position: absolute; font-weight: 900; font-size: 18px; color: #fff;
   text-shadow: 0 2px 4px #000; pointer-events: none; transform: translate(-50%, -50%);
-  animation: floatup .8s ease-out forwards;
+  display: none; will-change: transform, opacity;
 }
 .floater.head { color: var(--accent-2); font-size: 22px; }
 .floater.heal { color: var(--ok); font-size: 20px; }
@@ -419,3 +419,44 @@ body.low-hp #damage-vignette {
 .overlay .menu-card { text-align: center; }
 .score-big { font-size: 22px; margin: 16px 0 4px; }
 .score-big b { font-size: 44px; color: var(--accent-2); display: block; }
+
+/* ---------- Rendimiento: el desenfoque de fondo sobre un canvas WebGL se recalcula en cada
+   cuadro y en celulares cuesta caro. En el HUD usamos fondos sólidos semitransparentes. */
+#hud .glass, #hud .small-btn, #hud .round-btn, #hud .kf-item {
+  -webkit-backdrop-filter: none; backdrop-filter: none;
+}
+#hud .glass, #hud .small-btn, #hud .round-btn:not(.fire) { background: rgba(10, 14, 20, .68); }
+#hud .kf-item { background: rgba(10, 14, 20, .78); }
+#hitmarker, #crosshair, #streak, #dmg-dir, #heal-flash, #damage-vignette { will-change: opacity, transform; }
+
+/* ---------- Temas de enemigos */
+.chip-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip {
+  flex: 1 1 auto; min-width: 84px;
+  padding: 9px 10px; border-radius: 10px; cursor: pointer;
+  border: 1px solid rgba(255,255,255,.16); background: rgba(18, 26, 36, 0.8);
+  color: #fff; font: inherit; font-size: 13px; font-weight: 700;
+}
+.chip.selected { border-color: var(--accent); background: rgba(255, 90, 31, 0.2); }
+.theme-desc { margin-top: 6px; min-height: 1em; }
+.hint.mini { margin: 0; text-align: left; align-self: center; font-size: 11px; }
+
+/* ---------- Tablero de modos cooperativos */
+#coop-board {
+  position: absolute; left: 50%; top: calc(64px + env(safe-area-inset-top)); transform: translateX(-50%);
+  background: rgba(10, 14, 20, .72); border: 1px solid rgba(255,255,255,.14);
+  border-radius: 10px; padding: 6px 10px; min-width: 150px;
+  font-size: 12px; pointer-events: none; text-align: center;
+}
+#coop-board .big { font-size: 22px; font-weight: 900; color: var(--accent-2); letter-spacing: 1px; line-height: 1.1; }
+#coop-board .big.warn { color: var(--danger); }
+#coop-board .bar { height: 5px; background: rgba(255,255,255,.15); border-radius: 3px; overflow: hidden; margin: 4px 0; }
+#coop-board .bar i { display: block; height: 100%; background: linear-gradient(90deg, #ff5a1f, #ffd23f); }
+#coop-board ol { list-style: none; margin: 4px 0 0; padding: 0; text-align: left; }
+#coop-board li { display: flex; justify-content: space-between; gap: 12px; opacity: .9; }
+#coop-board li.me { color: var(--accent-2); font-weight: 700; }
+#coop-board li.down { opacity: .45; text-decoration: line-through; }
+.rank-list { list-style: none; padding: 0; margin: 10px auto 0; max-width: 280px; text-align: left; }
+.rank-list li { display: flex; justify-content: space-between; padding: 4px 8px; border-radius: 6px; }
+.rank-list li:first-child { background: rgba(255, 210, 63, .15); color: var(--accent-2); font-weight: 700; }
+.rank-list li.me { outline: 1px solid rgba(255,255,255,.3); }

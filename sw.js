@@ -1,4 +1,4 @@
-const CACHE_NAME = 'game-armas-v2';
+const CACHE_NAME = 'game-armas-v3';
 const ASSETS = [
   './',
   './index.html',

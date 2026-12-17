@@ -93,6 +93,43 @@ export function roundedBox(w, h, d, r = 0.02, seg = 2) {
   return geo;
 }
 
+/** Geometría cacheada por clave: se sube a la GPU una sola vez y se comparte entre enemigos. */
+export function cachedGeo(key, factory) {
+  let g = geoCache.get(key);
+  if (!g) {
+    g = factory();
+    g.userData.shared = true;
+    geoCache.set(key, g);
+  }
+  return g;
+}
+
+// Una sola función compartida => todos los materiales con borde comparten el mismo programa GPU.
+function rimOnBeforeCompile(shader) {
+  shader.uniforms.rimColor = { value: this.userData.rimColor };
+  shader.uniforms.rimPower = { value: this.userData.rimPower };
+  shader.fragmentShader = 'uniform vec3 rimColor;\nuniform float rimPower;\n' + shader.fragmentShader.replace(
+    '#include <opaque_fragment>',
+    `{
+      float rimF = 1.0 - saturate( dot( normal, normalize( vViewPosition ) ) );
+      outgoingLight += rimColor * pow( rimF, rimPower );
+    }
+    #include <opaque_fragment>`
+  );
+}
+
+/**
+ * Agrega luz de borde (rim light / fresnel) a un material estándar o físico.
+ * Hace que los enemigos se despeguen del video de la cámara sin necesitar post-procesado.
+ */
+export function applyRim(material, color = 0x88ccff, strength = 0.6, power = 2.6) {
+  material.userData.rimColor = new THREE.Color(color).multiplyScalar(strength);
+  material.userData.rimPower = power;
+  material.onBeforeCompile = rimOnBeforeCompile;
+  material.customProgramCacheKey = () => 'rim1';
+  return material;
+}
+
 /** Textura radial suave cacheada para halos aditivos. */
 export function glowTexture(color = '255,255,255') {
   if (glowCache.has(color)) return glowCache.get(color);

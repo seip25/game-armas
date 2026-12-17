@@ -8,10 +8,29 @@ const WEAPON_DAMAGE = {
 };
 
 const MODES = {
-  '1v1': { maxPlayers: 2, scoreLimit: 5 },
-  teams: { maxPlayers: 12, scoreLimit: 10 },
-  ffa: { maxPlayers: 12, scoreLimit: 8 },
+  '1v1': { kind: 'pvp', maxPlayers: 2, scoreLimit: 5, minPlayers: 2 },
+  teams: { kind: 'pvp', maxPlayers: 12, scoreLimit: 10, minPlayers: 2 },
+  ffa: { kind: 'pvp', maxPlayers: 12, scoreLimit: 8, minPlayers: 2 },
+  // Cooperativos / contra bots: cada celular pelea contra sus propios bots y el servidor suma.
+  race: { kind: 'bots', maxPlayers: 8, scoreLimit: 0, minPlayers: 1 },
+  horde: { kind: 'bots', maxPlayers: 6, scoreLimit: 0, minPlayers: 1 },
 };
+
+const THEMES = new Set(['zombis', 'robots', 'aranas', 'vampiros', 'mixto']);
+const DURATIONS = new Set([60, 120, 180]);
+const HORDE_SIZES = new Set([30, 50, 100, 150]);
+
+function sanitizeTheme(t) {
+  return THEMES.has(t) ? t : 'zombis';
+}
+function sanitizeDuration(d) {
+  const n = Number(d);
+  return DURATIONS.has(n) ? n : 60;
+}
+function sanitizeHorde(h) {
+  const n = Number(h);
+  return HORDE_SIZES.has(n) ? n : 50;
+}
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const rooms = new Map();
@@ -31,6 +50,13 @@ function serializeRoom(room) {
   return {
     id: room.id,
     mode: room.mode,
+    kind: MODES[room.mode].kind,
+    theme: room.theme,
+    duration: room.duration,
+    hordeSize: room.hordeSize,
+    remaining: room.remaining,
+    totalKills: room.totalKills,
+    remainingMs: room.endsAt ? Math.max(0, room.endsAt - Date.now()) : null,
     hasPassword: Boolean(room.password),
     hostId: room.hostId,
     status: room.status,
@@ -47,6 +73,8 @@ function serializeRoom(room) {
       connected: p.connected !== false,
       kills: p.kills,
       deaths: p.deaths,
+      score: p.score,
+      down: !!p.down,
     })),
   };
 }
@@ -111,6 +139,7 @@ function finalizeRemove(roomId, playerId) {
   room.players.delete(playerId);
 
   if (room.players.size === 0) {
+    clearRoomTimers(room);
     rooms.delete(roomId);
     return;
   }
@@ -120,11 +149,60 @@ function finalizeRemove(roomId, playerId) {
     if (first) room.hostId = first.id;
   }
 
-  if (room.status === 'playing' && room.players.size < 2) {
+  if (room.status === 'playing' && MODES[room.mode].kind === 'pvp' && room.players.size < 2) {
     room.status = 'lobby';
   }
+  if (room.status === 'playing' && room.mode === 'horde') checkHordeWipe(room);
 
   broadcast(room, { type: 'room_state', room: serializeRoom(room) });
+}
+
+function clearRoomTimers(room) {
+  if (room.timer) { clearTimeout(room.timer); room.timer = null; }
+  room.endsAt = null;
+}
+
+function ranking(room) {
+  return Array.from(room.players.values())
+    .map((p) => ({ id: p.id, name: p.name, score: p.score, kills: p.kills, deaths: p.deaths }))
+    .sort((a, b) => b.score - a.score || b.kills - a.kills);
+}
+
+function finishBots(room, result) {
+  if (room.status !== 'playing') return;
+  clearRoomTimers(room);
+  room.status = 'finished';
+  const rank = ranking(room);
+  let winner;
+  if (room.mode === 'race') winner = rank[0] ? rank[0].name : '—';
+  else winner = result === 'victory' ? '¡El equipo!' : 'La horda';
+  const serialized = serializeRoom(room);
+  broadcast(room, { type: 'game_over', winner, result, ranking: rank, room: serialized });
+}
+
+function checkHordeWipe(room) {
+  const players = Array.from(room.players.values()).filter((p) => p.connected !== false);
+  if (players.length && players.every((p) => p.down)) finishBots(room, 'defeat');
+}
+
+function newPlayer(ws, id, msg, team) {
+  return {
+    id,
+    ws,
+    name: sanitizeName(msg.name),
+    weaponId: sanitizeWeapon(msg.weaponId),
+    team,
+    shirtColor: sanitizeColor(msg.shirtColor),
+    hp: 100,
+    alive: true,
+    connected: true,
+    kills: 0,
+    deaths: 0,
+    score: 0,
+    down: false,
+    respawnTimer: null,
+    disconnectTimer: null,
+  };
 }
 
 function removePlayerFromRoom(ws, immediate = false) {
@@ -206,23 +284,17 @@ function handleMessage(ws, raw) {
       status: 'lobby',
       scoreLimit: MODES[mode].scoreLimit,
       teamScores: { red: 0, blue: 0 },
+      theme: sanitizeTheme(msg.theme),
+      duration: sanitizeDuration(msg.duration),
+      hordeSize: sanitizeHorde(msg.hordeSize),
+      remaining: null,
+      totalKills: 0,
+      bossMarks: [],
+      endsAt: null,
+      timer: null,
       players: new Map(),
     };
-    const player = {
-      id: playerId,
-      ws,
-      name: sanitizeName(msg.name),
-      weaponId: sanitizeWeapon(msg.weaponId),
-      team: mode === 'teams' ? 'red' : null,
-      shirtColor: sanitizeColor(msg.shirtColor),
-      hp: 100,
-      alive: true,
-      connected: true,
-      kills: 0,
-      deaths: 0,
-      respawnTimer: null,
-      disconnectTimer: null,
-    };
+    const player = newPlayer(ws, playerId, msg, mode === 'teams' ? 'red' : null);
     room.players.set(playerId, player);
     rooms.set(roomId, room);
     ws.data.roomId = roomId;
@@ -279,21 +351,8 @@ function handleMessage(ws, raw) {
     }
 
     removePlayerFromRoom(ws);
-    const player = {
-      id: playerId,
-      ws,
-      name: sanitizeName(msg.name),
-      weaponId: sanitizeWeapon(msg.weaponId),
-      team: room.mode === 'teams' ? pickBalancedTeam(room) : null,
-      shirtColor: sanitizeColor(msg.shirtColor),
-      hp: 100,
-      alive: room.status === 'playing',
-      connected: true,
-      kills: 0,
-      deaths: 0,
-      respawnTimer: null,
-      disconnectTimer: null,
-    };
+    const player = newPlayer(ws, playerId, msg, room.mode === 'teams' ? pickBalancedTeam(room) : null);
+    player.alive = room.status === 'playing';
     room.players.set(playerId, player);
     ws.data.roomId = room.id;
     send(ws, { type: 'joined', playerId, room: serializeRoom(room) });
@@ -319,10 +378,20 @@ function handleMessage(ws, raw) {
     return;
   }
 
+  if (msg.type === 'room_settings') {
+    if (room.hostId !== playerId || room.status === 'playing') return;
+    if (msg.theme) room.theme = sanitizeTheme(msg.theme);
+    if (msg.duration) room.duration = sanitizeDuration(msg.duration);
+    if (msg.hordeSize) room.hordeSize = sanitizeHorde(msg.hordeSize);
+    broadcast(room, { type: 'room_state', room: serializeRoom(room) });
+    return;
+  }
+
   if (msg.type === 'start') {
     if (room.hostId !== playerId) return;
-    if (room.players.size < 2) {
-      send(ws, { type: 'error', message: 'Se necesitan al menos 2 jugadores' });
+    const minP = MODES[room.mode].minPlayers;
+    if (room.players.size < minP) {
+      send(ws, { type: 'error', message: `Se necesitan al menos ${minP} jugadores` });
       return;
     }
     if (room.mode === 'teams') {
@@ -335,12 +404,24 @@ function handleMessage(ws, raw) {
     }
     room.status = 'playing';
     room.teamScores = { red: 0, blue: 0 };
+    clearRoomTimers(room);
+    room.totalKills = 0;
+    room.remaining = room.mode === 'horde' ? room.hordeSize : null;
+    room.bossMarks = room.mode === 'horde'
+      ? (room.hordeSize >= 100 ? [0.5, 0.9] : [0.6]).map((f) => Math.round(room.hordeSize * f))
+      : [];
     for (const p of room.players.values()) {
       if (p.respawnTimer) { clearTimeout(p.respawnTimer); p.respawnTimer = null; }
       p.hp = 100;
       p.alive = true;
       p.kills = 0;
       p.deaths = 0;
+      p.score = 0;
+      p.down = false;
+    }
+    if (room.mode === 'race') {
+      room.endsAt = Date.now() + room.duration * 1000 + 3000; // +3 s de cuenta regresiva
+      room.timer = setTimeout(() => finishBots(room, 'time'), room.duration * 1000 + 3000);
     }
     const serialized = serializeRoom(room);
     broadcast(room, { type: 'game_started', room: serialized });
@@ -351,18 +432,70 @@ function handleMessage(ws, raw) {
   if (msg.type === 'back_lobby') {
     if (room.hostId !== playerId) return;
     room.status = 'lobby';
+    clearRoomTimers(room);
+    room.remaining = null;
+    room.totalKills = 0;
     for (const p of room.players.values()) {
       if (p.respawnTimer) { clearTimeout(p.respawnTimer); p.respawnTimer = null; }
       p.hp = 100;
       p.alive = true;
       p.kills = 0;
       p.deaths = 0;
+      p.score = 0;
+      p.down = false;
     }
     broadcast(room, { type: 'room_state', room: serializeRoom(room) });
     return;
   }
 
+  // ---------------------------------------------- Modos contra bots
+  if (msg.type === 'bot_kill') {
+    if (room.status !== 'playing' || MODES[room.mode].kind !== 'bots') return;
+    const pts = Math.max(0, Math.min(3000, Math.round(Number(msg.points) || 0)));
+    player.kills++;
+    player.score += pts;
+    room.totalKills++;
+    let boss = false;
+    if (room.mode === 'horde') {
+      room.remaining = Math.max(0, room.remaining - 1);
+      const killed = room.hordeSize - room.remaining;
+      if (room.bossMarks.length && killed >= room.bossMarks[0]) {
+        room.bossMarks.shift();
+        boss = true;
+      }
+    }
+    broadcast(room, {
+      type: 'coop_update',
+      by: player.id,
+      byName: player.name,
+      enemy: String(msg.enemy || '').slice(0, 24),
+      head: !!msg.head,
+      boss,
+      room: serializeRoom(room),
+    });
+    if (room.mode === 'horde' && room.remaining <= 0) finishBots(room, 'victory');
+    return;
+  }
+
+  if (msg.type === 'player_down') {
+    if (room.status !== 'playing' || MODES[room.mode].kind !== 'bots') return;
+    player.down = true;
+    player.deaths++;
+    if (room.mode === 'race') player.score = Math.max(0, player.score - 100);
+    broadcast(room, { type: 'coop_down', playerId: player.id, name: player.name, room: serializeRoom(room) });
+    if (room.mode === 'horde') checkHordeWipe(room);
+    return;
+  }
+
+  if (msg.type === 'player_up') {
+    if (room.status !== 'playing') return;
+    player.down = false;
+    broadcast(room, { type: 'room_state', room: serializeRoom(room) });
+    return;
+  }
+
   if (msg.type === 'hit') {
+    if (MODES[room.mode].kind !== 'pvp') return;
     if (room.status !== 'playing' || !player.alive) return;
     const zone = msg.zone === 'head' ? 'head' : 'body';
     const wId = sanitizeWeapon(msg.weaponId || player.weaponId);

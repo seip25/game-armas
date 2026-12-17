@@ -105,6 +105,32 @@ export const sfx = {
     tone({ freq: 700, to: 900, dur: 0.08, gain: 0.22, type: 'triangle' });
     tone({ freq: 1050, to: 1350, dur: 0.12, gain: 0.22, type: 'triangle', delay: 0.07 });
   },
+  // ---- Criaturas
+  growl() {
+    tone({ freq: 95 + Math.random() * 30, to: 60, dur: 0.55, gain: 0.3, type: 'sawtooth' });
+    noiseBurst({ dur: 0.45, freq: 380, gain: 0.25, type: 'bandpass', q: 3 });
+  },
+  claw() {
+    noiseBurst({ dur: 0.12, freq: 2600, gain: 0.5, type: 'highpass' });
+    tone({ freq: 140, to: 60, dur: 0.15, gain: 0.5 });
+  },
+  screech() {
+    tone({ freq: 2400, to: 3600, dur: 0.18, gain: 0.08, type: 'sawtooth' });
+    noiseBurst({ dur: 0.15, freq: 5000, gain: 0.15, type: 'bandpass', q: 4 });
+  },
+  teleport() {
+    tone({ freq: 900, to: 180, dur: 0.3, gain: 0.12, type: 'sine' });
+    noiseBurst({ dur: 0.28, freq: 1200, gain: 0.18, type: 'bandpass', q: 2 });
+  },
+  land() { tone({ freq: 160, to: 70, dur: 0.12, gain: 0.3 }); noiseBurst({ dur: 0.08, freq: 900, gain: 0.25 }); },
+  spawn_zombie() { tone({ freq: 80, to: 55, dur: 0.6, gain: 0.25, type: 'sawtooth' }); noiseBurst({ dur: 0.35, freq: 500, gain: 0.3 }); },
+  spawn_vampire() { tone({ freq: 600, to: 120, dur: 0.45, gain: 0.12, type: 'triangle' }); noiseBurst({ dur: 0.4, freq: 1500, gain: 0.15, type: 'bandpass', q: 2 }); },
+  spawn_bat() { tone({ freq: 3200, to: 4200, dur: 0.1, gain: 0.06, type: 'square' }); tone({ freq: 3400, to: 4400, dur: 0.1, gain: 0.06, type: 'square', delay: 0.12 }); },
+  spawn_spider() { noiseBurst({ dur: 0.25, freq: 3200, gain: 0.15, type: 'bandpass', q: 5 }); },
+  windup_zombie() { sfx.growl(); },
+  windup_vampire() { tone({ freq: 300, to: 900, dur: 0.35, gain: 0.12, type: 'sawtooth' }); },
+  windup_bat() { sfx.screech(); },
+  windup_spider() { tone({ freq: 1400, to: 2200, dur: 0.25, gain: 0.08, type: 'square' }); },
 };
 
 export function vibrate(pattern) {

@@ -22,10 +22,7 @@ export class Grenade {
     this.model.scale.setScalar(1.25);
     root.add(this.model);
 
-    this.light = new THREE.PointLight(0xff2a2a, 2, 2.5);
-    this.light.position.y = 0.1;
-    root.add(this.light);
-
+    // Sin PointLight propia: agregar/quitar luces recompila todos los shaders (micro corte).
     this.led = new THREE.Sprite(new THREE.SpriteMaterial({
       map: glowTexture('255,60,40'),
       blending: THREE.AdditiveBlending,
@@ -33,7 +30,7 @@ export class Grenade {
       transparent: true,
     }));
     this.led.position.y = 0.12;
-    this.led.scale.setScalar(0.22);
+    this.led.scale.setScalar(0.3);
     root.add(this.led);
 
     this.ang = new THREE.Vector3(6, 4, 5);
@@ -69,7 +66,6 @@ export class Grenade {
     const progress = 1 - this.fuse / this.maxFuse;
     const freq = 10 + progress * 35;
     const on = Math.sin((this.maxFuse - this.fuse) * freq) > 0;
-    this.light.intensity = on ? 3.5 : 0.2;
     this.led.visible = on;
   }
 

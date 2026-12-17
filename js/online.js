@@ -1,6 +1,6 @@
 const DEFAULT_WS_URL = 'wss://vps-5161722-x.dattaweb.com/ws';
 
-/** Cliente WebSocket para salas online (1v1, equipos, todos contra todos) con reconexión automática. */
+/** Cliente WebSocket para salas online (1v1, equipos, todos contra todos, carrera y horda) con reconexión automática. */
 export class OnlineClient {
   constructor(callbacks = {}) {
     this.url = new URLSearchParams(location.search).get('ws') || DEFAULT_WS_URL;
@@ -72,6 +72,12 @@ export class OnlineClient {
         } else if (msg.type === 'game_over') {
           this.room = msg.room;
           this.cb.onGameOver?.(msg);
+        } else if (msg.type === 'coop_update') {
+          this.room = msg.room;
+          this.cb.onCoopUpdate?.(msg);
+        } else if (msg.type === 'coop_down') {
+          this.room = msg.room;
+          this.cb.onCoopDown?.(msg);
         } else if (msg.type === 'rejoin_failed') {
           this.lastSession = null;
           this.manualClose = true;
@@ -154,8 +160,24 @@ export class OnlineClient {
     }
   }
 
-  createRoom({ name, mode, password, weaponId, shirtColor }) {
-    this.send({ type: 'create', name, mode, password, weaponId, shirtColor });
+  createRoom({ name, mode, password, weaponId, shirtColor, theme, duration, hordeSize }) {
+    this.send({ type: 'create', name, mode, password, weaponId, shirtColor, theme, duration, hordeSize });
+  }
+
+  setRoomSettings(settings) {
+    this.send({ type: 'room_settings', ...settings });
+  }
+
+  sendBotKill(points, head, enemy) {
+    this.send({ type: 'bot_kill', points, head, enemy });
+  }
+
+  sendDown() {
+    this.send({ type: 'player_down' });
+  }
+
+  sendUp() {
+    this.send({ type: 'player_up' });
   }
 
   joinRoom({ roomId, password, name, weaponId, shirtColor }) {

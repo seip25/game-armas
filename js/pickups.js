@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { roundedBox, glowTexture } from './gfx.js';
+import { roundedBox, glowTexture, cachedGeo } from './gfx.js';
 
 let beamTex = null;
 function getBeamTexture() {
@@ -32,7 +32,7 @@ const redCrossMat = new THREE.MeshStandardMaterial({
 export function buildGrenadeModel() {
   const g = new THREE.Group();
 
-  const body = new THREE.Mesh(new THREE.SphereGeometry(0.068, 16, 12), oliveMat);
+  const body = new THREE.Mesh(cachedGeo('gBody', () => new THREE.SphereGeometry(0.068, 16, 12)), oliveMat);
   body.scale.set(0.9, 1.15, 0.9);
   body.castShadow = true;
   g.add(body);
@@ -40,14 +40,14 @@ export function buildGrenadeModel() {
   // Anillos de fragmentación
   for (const y of [-0.028, 0, 0.028]) {
     const r = y === 0 ? 0.062 : 0.056;
-    const ring = new THREE.Mesh(new THREE.TorusGeometry(r, 0.004, 6, 16), oliveMat);
+    const ring = new THREE.Mesh(cachedGeo('gRing' + r, () => new THREE.TorusGeometry(r, 0.004, 6, 16)), oliveMat);
     ring.rotation.x = Math.PI / 2;
     ring.position.y = y;
     g.add(ring);
   }
 
   // Cuello metálico
-  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.025, 0.032, 12), steelMat);
+  const neck = new THREE.Mesh(cachedGeo('gNeck', () => new THREE.CylinderGeometry(0.022, 0.025, 0.032, 12)), steelMat);
   neck.position.y = 0.085;
   neck.castShadow = true;
   g.add(neck);
@@ -59,7 +59,7 @@ export function buildGrenadeModel() {
   g.add(lever);
 
   // Anilla
-  const pin = new THREE.Mesh(new THREE.TorusGeometry(0.018, 0.003, 6, 14), steelMat);
+  const pin = new THREE.Mesh(cachedGeo('gPin', () => new THREE.TorusGeometry(0.018, 0.003, 6, 14)), steelMat);
   pin.position.set(-0.026, 0.092, 0);
   pin.rotation.y = Math.PI / 2;
   g.add(pin);
@@ -75,10 +75,10 @@ function buildMedkitModel() {
 
   // Cruz roja en ambas caras
   for (const sz of [-0.072, 0.072]) {
-    const h = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.032, 0.008), redCrossMat);
+    const h = new THREE.Mesh(cachedGeo('mkH', () => new THREE.BoxGeometry(0.11, 0.032, 0.008)), redCrossMat);
     h.position.z = sz;
     g.add(h);
-    const v = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.11, 0.008), redCrossMat);
+    const v = new THREE.Mesh(cachedGeo('mkV', () => new THREE.BoxGeometry(0.032, 0.11, 0.008)), redCrossMat);
     v.position.z = sz;
     g.add(v);
   }
@@ -114,8 +114,7 @@ export class Pickup {
     root.add(this.model);
 
     // Baliza vertical aditiva
-    const beamGeo = new THREE.CylinderGeometry(0.18, 0.18, 1.4, 18, 1, true);
-    beamGeo.translate(0, 0.7, 0);
+    const beamGeo = cachedGeo('pkBeam', () => new THREE.CylinderGeometry(0.18, 0.18, 1.4, 18, 1, true).translate(0, 0.7, 0));
     this.beamMat = new THREE.MeshBasicMaterial({
       map: getBeamTexture(),
       color,
@@ -130,7 +129,7 @@ export class Pickup {
     root.add(this.beam);
 
     // Anillo pulsante en el piso
-    const ringGeo = new THREE.RingGeometry(0.24, 0.3, 32).rotateX(-Math.PI / 2);
+    const ringGeo = cachedGeo('pkRing', () => new THREE.RingGeometry(0.24, 0.3, 32).rotateX(-Math.PI / 2));
     this.ringMat = new THREE.MeshBasicMaterial({
       color,
       transparent: true,
@@ -159,7 +158,7 @@ export class Pickup {
 
     // Hitbox invisible para raycaster (mirar para agarrar / disparar)
     this.hitMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(0.35, 10, 8),
+      cachedGeo('pkHit', () => new THREE.SphereGeometry(0.35, 10, 8)),
       new THREE.MeshBasicMaterial({ opacity: 0, transparent: true, depthWrite: false })
     );
     this.hitMesh.position.y = 0.26;

@@ -1,97 +1,191 @@
 import * as THREE from 'three';
-import { roundedBox, glowTexture } from './gfx.js';
+import { roundedBox, glowTexture, cachedGeo, applyRim } from './gfx.js';
 
+// ======================================================================= Tipos
+/**
+ * model:  robot | zombie | vampire | spider | bat
+ * attack: ranged (láser de aviso + disparo) | melee (se acerca, carga y golpea)
+ * Habilidades: revive (se levanta si no es tiro a la cabeza), teleport, drain (roba vida),
+ *              summon (invoca esbirros), lunge (salto), fly (vuela), zigzag, explode (explota al morir)
+ */
 export const ENEMY_TYPES = {
+  // ---------------- Robots
   soldado: {
-    name: 'Soldado',
-    armor: 0xe8672a,
-    accent: 0x29323d,
-    emissive: 0x00e5ff,
-    hp: 100,
-    scale: 1.0,
-    speedMult: 1.0,
-    aimMult: 1.0,
-    dmgMult: 1.0,
-    burst: 1,
+    name: 'Soldado', model: 'robot', attack: 'ranged', spawn: 'beam', death: 'debris',
+    armor: 0xe8672a, accent: 0x29323d, emissive: 0x00e5ff,
+    hp: 100, scale: 1.0, speedMult: 1.0, aimMult: 1.0, dmgMult: 1.0, burst: 1, points: 100,
   },
   explorador: {
-    name: 'Explorador',
-    armor: 0xd8e4ea,
-    accent: 0x16c0b0,
-    emissive: 0x40ff9a,
-    hp: 60,
-    scale: 0.9,
-    speedMult: 1.6,
-    aimMult: 0.8,
-    dmgMult: 0.7,
-    burst: 1,
-    slim: true,
-    zigzag: true,
+    name: 'Explorador', model: 'robot', attack: 'ranged', spawn: 'beam', death: 'debris',
+    armor: 0xd8e4ea, accent: 0x16c0b0, emissive: 0x40ff9a,
+    hp: 60, scale: 0.9, speedMult: 1.6, aimMult: 0.8, dmgMult: 0.7, burst: 1, slim: true, zigzag: true, points: 90,
+  },
+  fantasma: {
+    name: 'Fantasma', model: 'robot', attack: 'ranged', spawn: 'mist', death: 'debris',
+    armor: 0x2a2f3a, accent: 0x7b5cff, emissive: 0xc07bff,
+    hp: 80, scale: 0.95, speedMult: 1.0, aimMult: 0.9, dmgMult: 0.9, burst: 1, slim: true, teleport: true, points: 130,
   },
   pesado: {
-    name: 'Pesado',
-    armor: 0x8a1c24,
-    accent: 0x4a5058,
-    emissive: 0xff2a6a,
-    hp: 250,
-    scale: 1.25,
-    speedMult: 0.6,
-    aimMult: 1.15,
-    dmgMult: 1.5,
-    burst: 3,
-    heavy: true,
+    name: 'Pesado', model: 'robot', attack: 'ranged', spawn: 'beam', death: 'debris',
+    armor: 0x8a1c24, accent: 0x4a5058, emissive: 0xff2a6a,
+    hp: 250, scale: 1.25, speedMult: 0.6, aimMult: 1.15, dmgMult: 1.5, burst: 3, heavy: true, points: 200,
   },
   jefe: {
-    name: 'JEFE',
-    armor: 0x7a1620,
-    accent: 0xd4a017,
-    emissive: 0xffb020,
-    hp: 600,
-    scale: 1.5,
-    speedMult: 0.5,
-    aimMult: 1.0,
-    dmgMult: 1.8,
-    burst: 5,
-    heavy: true,
-    boss: true,
+    name: 'JEFE', model: 'robot', attack: 'ranged', spawn: 'beam', death: 'debris',
+    armor: 0x7a1620, accent: 0xd4a017, emissive: 0xffb020,
+    hp: 600, scale: 1.5, speedMult: 0.5, aimMult: 1.0, dmgMult: 1.8, burst: 5, heavy: true, boss: true, points: 500,
+    bossText: 'Blindaje pesado y ráfagas de 5 tiros',
+  },
+
+  // ---------------- Zombis
+  zombi: {
+    name: 'Zombi', model: 'zombie', attack: 'melee', spawn: 'rise', death: 'gore',
+    skin: 0x7f9a64, cloth: 0x3c4a5a, pants: 0x2b2f3a, emissive: 0xd8ff3c, blood: 0x5a0606,
+    hp: 90, scale: 1.0, speedMult: 0.7, aimMult: 1.0, dmgMult: 1.2, revive: true, points: 100,
+  },
+  corredor: {
+    name: 'Corredor', model: 'zombie', attack: 'melee', spawn: 'rise', death: 'gore',
+    skin: 0x9aa37a, cloth: 0x6a2a24, pants: 0x34302a, emissive: 0xff5a2a, blood: 0x5a0606,
+    hp: 60, scale: 0.95, speedMult: 1.9, aimMult: 0.8, dmgMult: 0.8, slim: true, zigzag: true, points: 110,
+  },
+  escupidor: {
+    name: 'Escupidor', model: 'zombie', attack: 'ranged', spawn: 'rise', death: 'gore',
+    skin: 0x6f8a52, cloth: 0x4a5a2a, pants: 0x2a2d22, emissive: 0x9cff30, blood: 0x2f6a10,
+    laserColor: 0x8cff3c, shotColor: 0x9cff30, shotWidth: 0.03,
+    hp: 80, scale: 1.0, speedMult: 0.75, aimMult: 1.1, dmgMult: 1.0, burst: 1, revive: true, points: 120,
+  },
+  tanque: {
+    name: 'Tanque', model: 'zombie', attack: 'melee', spawn: 'rise', death: 'gore',
+    skin: 0x6d8a5a, cloth: 0x5a4a3a, pants: 0x262420, emissive: 0xb8ff40, blood: 0x2f6a10,
+    hp: 280, scale: 1.25, speedMult: 0.55, aimMult: 1.2, dmgMult: 2.0, heavy: true, explode: true, points: 220,
+  },
+  abominacion: {
+    name: 'ABOMINACIÓN', model: 'zombie', attack: 'melee', spawn: 'rise', death: 'gore',
+    skin: 0x5c7a4a, cloth: 0x3a2a22, pants: 0x1e1c18, emissive: 0xff3030, blood: 0x5a0606,
+    hp: 900, scale: 1.65, speedMult: 0.55, aimMult: 1.2, dmgMult: 2.2, heavy: true, boss: true, summon: 'zombi', points: 600,
+    bossText: 'Invoca zombis · golpe brutal',
+  },
+
+  // ---------------- Arañas robot
+  arana: {
+    name: 'Araña', model: 'spider', attack: 'melee', spawn: 'drop', death: 'debris',
+    armor: 0x30343c, accent: 0xd0d6de, emissive: 0xff3030,
+    hp: 45, scale: 1.0, speedMult: 2.0, aimMult: 0.7, dmgMult: 0.7, lunge: true, zigzag: true, points: 70,
+  },
+  aranaLaser: {
+    name: 'Araña láser', model: 'spider', attack: 'ranged', spawn: 'drop', death: 'debris',
+    armor: 0x3a4048, accent: 0xe8672a, emissive: 0x00e5ff,
+    hp: 110, scale: 1.35, speedMult: 1.1, aimMult: 1.0, dmgMult: 1.0, burst: 2, turret: true, points: 140,
+  },
+  reina: {
+    name: 'REINA ARAÑA', model: 'spider', attack: 'ranged', spawn: 'drop', death: 'debris',
+    armor: 0x2a1a22, accent: 0xb02040, emissive: 0xff2a6a,
+    hp: 750, scale: 2.4, speedMult: 0.55, aimMult: 1.0, dmgMult: 1.5, burst: 4, turret: true, boss: true, summon: 'arana', points: 600,
+    bossText: 'Suelta arañas · ráfagas de 4',
+  },
+
+  // ---------------- Vampiros
+  vampiro: {
+    name: 'Vampiro', model: 'vampire', attack: 'melee', spawn: 'mist', death: 'ash',
+    skin: 0xd8d0d8, cloth: 0x16131c, cape: 0x6a0a18, emissive: 0xff2040, blood: 0x7a0010,
+    hp: 110, scale: 1.0, speedMult: 1.0, aimMult: 0.9, dmgMult: 1.1, teleport: true, drain: true, points: 140,
+  },
+  murcielago: {
+    name: 'Murciélago', model: 'bat', attack: 'melee', spawn: 'mist', death: 'ash',
+    skin: 0x2a2228, cloth: 0x1a1418, emissive: 0xff3030, blood: 0x7a0010,
+    hp: 30, scale: 1.0, speedMult: 2.1, aimMult: 0.6, dmgMult: 0.5, fly: true, zigzag: true, points: 60,
+  },
+  conde: {
+    name: 'EL CONDE', model: 'vampire', attack: 'melee', spawn: 'mist', death: 'ash',
+    skin: 0xe8e0e8, cloth: 0x0e0b12, cape: 0x8a0014, emissive: 0xff1030, blood: 0x7a0010,
+    hp: 800, scale: 1.45, speedMult: 0.9, aimMult: 1.0, dmgMult: 1.8, teleport: true, drain: true, boss: true, summon: 'murcielago', points: 600,
+    bossText: 'Se teletransporta · invoca murciélagos',
   },
 };
 
-const shared = {
-  dark: new THREE.MeshStandardMaterial({ color: 0x1c2128, metalness: 0.55, roughness: 0.5 }),
-  joint: new THREE.MeshStandardMaterial({ color: 0x3b424b, metalness: 0.7, roughness: 0.35 }),
-  gunMetal: new THREE.MeshStandardMaterial({ color: 0x181c22, metalness: 0.8, roughness: 0.35 }),
-  shadowTex: null,
-  armorCache: new Map(),
-  accentCache: new Map(),
+/** Temas elegibles antes de la partida: [tipo, peso, oleada mínima]. */
+export const THEMES = {
+  zombis: {
+    name: 'Zombis', desc: 'Se levantan si no les das en la cabeza',
+    pool: [['zombi', 1, 0], ['corredor', 0.4, 2], ['escupidor', 0.3, 3], ['tanque', 0.14, 4]],
+    boss: 'abominacion', showcase: ['zombi', 'corredor', 'tanque'],
+  },
+  robots: {
+    name: 'Robots', desc: 'Láseres, ráfagas y teletransporte',
+    pool: [['soldado', 1, 0], ['explorador', 0.35, 3], ['fantasma', 0.3, 2], ['pesado', 0.15, 4]],
+    boss: 'jefe', showcase: ['soldado', 'explorador', 'pesado'],
+  },
+  aranas: {
+    name: 'Arañas robot', desc: 'Rápidas, saltan y vienen en enjambre',
+    pool: [['arana', 1, 0], ['aranaLaser', 0.4, 2]],
+    boss: 'reina', showcase: ['arana', 'aranaLaser', 'arana'], swarm: 1.5,
+  },
+  vampiros: {
+    name: 'Vampiros', desc: 'Se teletransportan y te roban vida',
+    pool: [['vampiro', 1, 0], ['murcielago', 0.7, 1]],
+    boss: 'conde', showcase: ['vampiro', 'murcielago', 'vampiro'],
+  },
+  mixto: {
+    name: 'Mixto', desc: 'Un poco de todo',
+    pool: [['zombi', 1, 0], ['soldado', 0.8, 0], ['arana', 0.6, 1], ['vampiro', 0.5, 2], ['murcielago', 0.4, 2],
+      ['corredor', 0.3, 3], ['fantasma', 0.3, 3], ['escupidor', 0.25, 3], ['aranaLaser', 0.25, 4], ['tanque', 0.12, 5], ['pesado', 0.12, 5]],
+    boss: ['abominacion', 'jefe', 'reina', 'conde'], showcase: ['zombi', 'soldado', 'vampiro'],
+  },
 };
 
-function getArmorMat(hex) {
-  if (!shared.armorCache.has(hex)) {
-    shared.armorCache.set(hex, new THREE.MeshPhysicalMaterial({
-      color: hex,
-      metalness: 0.3,
-      roughness: 0.4,
-      clearcoat: 0.6,
-      clearcoatRoughness: 0.3,
-    }));
+/** Elige un tipo según el tema y la oleada. */
+export function pickEnemyType(themeKey, wave, aliveTypes = []) {
+  const theme = THEMES[themeKey] || THEMES.zombis;
+  const opts = theme.pool.filter(([, , min]) => wave >= min);
+  let total = 0;
+  for (const [, w] of opts) total += w;
+  let r = Math.random() * total;
+  for (const [t, w] of opts) {
+    r -= w;
+    if (r <= 0) {
+      // Limita los pesados a uno vivo a la vez
+      if ((t === 'tanque' || t === 'pesado') && aliveTypes.includes(t)) return opts[0][0];
+      return t;
+    }
   }
-  return shared.armorCache.get(hex).clone();
+  return opts[0][0];
 }
 
-function getAccentMat(hex) {
-  if (!shared.accentCache.has(hex)) {
-    shared.accentCache.set(hex, new THREE.MeshStandardMaterial({
-      color: hex,
-      metalness: 0.45,
-      roughness: 0.4,
-    }));
-  }
-  return shared.accentCache.get(hex);
+export function pickBossType(themeKey) {
+  const b = (THEMES[themeKey] || THEMES.zombis).boss;
+  return Array.isArray(b) ? b[Math.floor(Math.random() * b.length)] : b;
 }
 
-function shadowTexture() {
-  if (shared.shadowTex) return shared.shadowTex;
+// ======================================================================= Recursos compartidos
+const G = {
+  box: (w, h, d) => cachedGeo(`bx${w},${h},${d}`, () => new THREE.BoxGeometry(w, h, d)),
+  rbox: (w, h, d, r = 0.02) => roundedBox(w, h, d, r),
+  cap: (r, l, cs = 4, rs = 10) => cachedGeo(`cp${r},${l},${cs},${rs}`, () => new THREE.CapsuleGeometry(r, l, cs, rs)),
+  sph: (r, ws = 16, hs = 12) => cachedGeo(`sp${r},${ws},${hs}`, () => new THREE.SphereGeometry(r, ws, hs)),
+  cyl: (rt, rb, h, s = 12) => cachedGeo(`cy${rt},${rb},${h},${s}`, () => new THREE.CylinderGeometry(rt, rb, h, s)),
+  cone: (r, h, s = 8) => cachedGeo(`cn${r},${h},${s}`, () => new THREE.ConeGeometry(r, h, s)),
+};
+
+const MAT = {};
+function shared(key, factory) {
+  if (!MAT[key]) MAT[key] = factory();
+  return MAT[key];
+}
+const stdMat = (hex, metalness = 0.3, roughness = 0.6) =>
+  shared(`std${hex},${metalness},${roughness}`, () => new THREE.MeshStandardMaterial({ color: hex, metalness, roughness }));
+const glowMat = (hex, intensity = 2.5) =>
+  shared(`glow${hex},${intensity}`, () => new THREE.MeshStandardMaterial({ color: hex, emissive: hex, emissiveIntensity: intensity, toneMapped: false }));
+const haloMat = (hex, opacity = 0.7) =>
+  shared(`halo${hex},${opacity}`, () => new THREE.SpriteMaterial({
+    map: glowTexture('255,255,255'), color: hex, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, opacity,
+  }));
+const darkMat = () => stdMat(0x1c2128, 0.55, 0.5);
+const jointMat = () => stdMat(0x3b424b, 0.7, 0.35);
+const gunMetalMat = () => stdMat(0x181c22, 0.8, 0.35);
+
+let shadowMatShared = null;
+function shadowMaterial() {
+  if (shadowMatShared) return shadowMatShared;
   const c = document.createElement('canvas');
   c.width = c.height = 64;
   const g = c.getContext('2d');
@@ -100,17 +194,469 @@ function shadowTexture() {
   grd.addColorStop(1, 'rgba(0,0,0,0)');
   g.fillStyle = grd;
   g.fillRect(0, 0, 64, 64);
-  shared.shadowTex = new THREE.CanvasTexture(c);
-  return shared.shadowTex;
+  shadowMatShared = new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false, opacity: 0.7 });
+  return shadowMatShared;
 }
 
+const laserGeo = cachedGeo('laserCore', () => {
+  const g = new THREE.CylinderGeometry(0.004, 0.004, 1, 6);
+  g.rotateX(Math.PI / 2);
+  g.translate(0, 0, 0.5);
+  return g;
+});
+const laserGlowGeo = cachedGeo('laserGlow', () => {
+  const g = new THREE.CylinderGeometry(0.015, 0.015, 1, 6);
+  g.rotateX(Math.PI / 2);
+  g.translate(0, 0, 0.5);
+  return g;
+});
+const hpBgMat = new THREE.SpriteMaterial({ color: 0x0a0d12, transparent: true, opacity: 0.75, depthTest: false });
+const muzzleSpriteMat = new THREE.SpriteMaterial({
+  map: glowTexture('255,210,120'), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true,
+});
+
+const UP = new THREE.Vector3(0, 1, 0);
 const tmpV = new THREE.Vector3();
 const tmpV2 = new THREE.Vector3();
 const tmpSide = new THREE.Vector3();
+const tmpQ = new THREE.Quaternion();
 
+/** Material principal por enemigo (se usa para el destello de impacto). Lleva luz de borde. */
+function makeMainMat(cfg) {
+  let m;
+  if (cfg.model === 'robot' || cfg.model === 'spider') {
+    m = new THREE.MeshPhysicalMaterial({ color: cfg.armor, metalness: 0.3, roughness: 0.4, clearcoat: 0.6, clearcoatRoughness: 0.3 });
+  } else {
+    const rough = cfg.model === 'bat' ? 0.95 : cfg.model === 'vampire' ? 0.55 : 0.85;
+    m = new THREE.MeshStandardMaterial({ color: cfg.skin, metalness: 0.0, roughness: rough });
+  }
+  return applyRim(m, cfg.emissive, cfg.model === 'zombie' ? 0.35 : 0.5);
+}
+
+// ======================================================================= Constructores de modelos
+function buildRobot(e, cfg) {
+  const body = e.body;
+  const slim = cfg.slim ? 0.85 : 1.0;
+  const bulk = cfg.heavy ? 1.18 : 1.0;
+  const armor = e.mainMat;
+  const accent = stdMat(cfg.accent, 0.45, 0.4);
+  const dark = darkMat(), joint = jointMat(), gunMetal = gunMetalMat();
+  const glow = glowMat(cfg.emissive, 3.0);
+  const add = e._add.bind(e);
+
+  e.legs = [];
+  for (const side of [-1, 1]) {
+    const hip = new THREE.Group();
+    hip.position.set(0.11 * side * slim, 0.85, 0);
+    body.add(hip);
+    add(new THREE.Mesh(G.cap(0.062 * slim, 0.28), dark), 'body', hip).position.y = -0.2;
+    add(new THREE.Mesh(G.rbox(0.11 * slim, 0.1, 0.11, 0.02), accent), 'body', hip).position.set(0, -0.4, -0.02);
+    add(new THREE.Mesh(G.rbox(0.12 * slim, 0.32, 0.13, 0.025), armor), 'body', hip).position.y = -0.6;
+    add(new THREE.Mesh(G.box(0.02, 0.2, 0.14), glow), null, hip, false).position.set(0.055 * side * slim, -0.6, 0);
+    add(new THREE.Mesh(G.rbox(0.12 * slim, 0.07, 0.22, 0.02), dark), 'body', hip).position.set(0, -0.81, -0.04);
+    e.legs.push(hip);
+  }
+
+  add(new THREE.Mesh(G.rbox(0.32 * slim * bulk, 0.14, 0.22 * bulk, 0.02), dark), 'body').position.y = 0.88;
+  add(new THREE.Mesh(G.rbox(0.34 * slim * bulk, 0.08, 0.24 * bulk, 0.015), accent), 'body').position.y = 0.92;
+  add(new THREE.Mesh(G.rbox(0.28 * slim * bulk, 0.08, 0.2, 0.015), joint), 'body').position.y = 1.0;
+  add(new THREE.Mesh(G.rbox(0.3 * slim * bulk, 0.08, 0.21, 0.015), dark), 'body').position.y = 1.07;
+
+  add(new THREE.Mesh(G.rbox(0.44 * slim * bulk, 0.34, 0.28 * bulk, 0.03), armor), 'body').position.y = 1.24;
+  add(new THREE.Mesh(G.rbox(0.32 * slim * bulk, 0.2, 0.06, 0.02), accent), 'body').position.set(0, 1.25, -0.14 * bulk);
+
+  const coreGeo = cachedGeo('robotCore', () => new THREE.CylinderGeometry(0.055, 0.055, 0.03, 18).rotateX(Math.PI / 2));
+  add(new THREE.Mesh(coreGeo, glow), 'body', body, false).position.set(0, 1.26, -0.17 * bulk);
+  e._halo(body, cfg.emissive, 0.26, 0, 1.26, -0.19 * bulk, true);
+
+  const packW = cfg.heavy ? 0.36 : 0.26;
+  const packH = cfg.heavy ? 0.34 : 0.26;
+  add(new THREE.Mesh(G.rbox(packW, packH, 0.14, 0.02), dark), 'body').position.set(0, 1.24, 0.18 * bulk);
+  for (const sx of [-0.07, 0.07]) {
+    add(new THREE.Mesh(G.box(0.06, 0.14, 0.02), joint), 'body').position.set(sx, 1.25, 0.25 * bulk);
+  }
+  add(new THREE.Mesh(G.box(0.08, 0.025, 0.02), glow), null, body, false).position.set(0, 1.36, 0.25 * bulk);
+  add(new THREE.Mesh(G.cyl(0.06, 0.075, 0.09), joint), 'body').position.y = 1.44;
+
+  const head = new THREE.Group();
+  head.position.y = 1.58;
+  body.add(head);
+  e.head = head;
+  add(new THREE.Mesh(G.sph(0.135, 20, 16), armor), 'head', head).scale.set(0.95, 0.92, 1.05);
+  add(new THREE.Mesh(G.rbox(0.18, 0.09, 0.16, 0.02), accent), 'head', head).position.set(0, -0.05, -0.03);
+  const visorGeo = cachedGeo('robotVisor', () => new THREE.CylinderGeometry(0.138, 0.138, 0.055, 24, 1, true, Math.PI - 1.1, 2.2));
+  add(new THREE.Mesh(visorGeo, e.eyeMat), 'head', head, false).position.set(0, 0.01, -0.01);
+  const vh = e._halo(head, cfg.emissive, 0.32, 0, 0.01, -0.15, false, 0.45);
+  vh.scale.set(0.32, 0.14, 1);
+  add(new THREE.Mesh(G.cyl(0.007, 0.009, 0.14, 6), joint), null, head).position.set(0.09, 0.14, 0.02);
+  add(new THREE.Mesh(G.sph(0.016, 8, 8), glow), null, head, false).position.set(0.09, 0.21, 0.02);
+
+  e.arms = [];
+  for (const side of [-1, 1]) {
+    const sh = new THREE.Group();
+    sh.position.set(0.28 * side * slim * bulk, 1.35, 0);
+    body.add(sh);
+    const ps = cfg.heavy ? 0.16 : 0.11;
+    add(new THREE.Mesh(G.rbox(ps, ps, ps * 1.1, 0.025), accent), 'body', sh);
+    add(new THREE.Mesh(G.cap(0.048 * slim, 0.2, 4, 8), armor), 'body', sh).position.y = -0.17;
+    const fore = add(new THREE.Mesh(G.rbox(0.09 * slim, 0.24, 0.09 * slim, 0.02), dark), 'body', sh);
+    fore.position.set(0, -0.32, -0.1);
+    fore.rotation.x = Math.PI / 2.4;
+    add(new THREE.Mesh(G.box(0.018, 0.16, 0.095 * slim), glow), null, sh, false).position.set(0.042 * side * slim, -0.32, -0.1);
+    add(new THREE.Mesh(G.rbox(0.06, 0.06, 0.07, 0.015), joint), 'body', sh).position.set(0, -0.37, -0.23);
+    e.arms.push(sh);
+  }
+
+  const gun = new THREE.Group();
+  gun.position.set(0, -0.36, -0.3);
+  e.arms[1].add(gun);
+  add(new THREE.Mesh(G.rbox(0.065, 0.085, 0.3, 0.015), gunMetal), 'body', gun);
+  const barrel = add(new THREE.Mesh(G.cyl(0.014, 0.014, 0.22, 10), joint), 'body', gun);
+  barrel.rotation.x = Math.PI / 2;
+  barrel.position.set(0, 0.015, -0.22);
+  add(new THREE.Mesh(G.rbox(0.032, 0.11, 0.05, 0.008), dark), 'body', gun).position.set(0, -0.07, -0.04);
+  add(new THREE.Mesh(G.box(0.07, 0.012, 0.22), glow), null, gun, false).position.set(0, 0.02, -0.04);
+  e.gunTip.position.set(0, 0.015, -0.34);
+  gun.add(e.gunTip);
+
+  e.arms[0].rotation.x = -0.6;
+  e.arms[1].rotation.x = -0.2;
+  e.centerY = 1.1;
+  e.topY = 2.0;
+}
+
+function buildZombie(e, cfg) {
+  const body = e.body;
+  const bulk = cfg.heavy ? 1.35 : 1.0;
+  const slim = cfg.slim ? 0.88 : 1.0;
+  const skin = e.mainMat;
+  const cloth = stdMat(cfg.cloth, 0.0, 0.95);
+  const pants = stdMat(cfg.pants ?? 0x2b2f3a, 0.0, 0.95);
+  const blood = stdMat(0x3a0505, 0.1, 0.35);
+  const dark = stdMat(0x161412, 0.1, 0.8);
+  const hair = stdMat(0x1d1a16, 0.0, 1.0);
+  const add = e._add.bind(e);
+
+  e.legs = [];
+  for (const side of [-1, 1]) {
+    const hip = new THREE.Group();
+    hip.position.set(0.1 * side * bulk * slim, 0.86, 0);
+    body.add(hip);
+    add(new THREE.Mesh(G.cap(0.07 * bulk * slim, 0.28), pants), 'body', hip).position.y = -0.2;
+    add(new THREE.Mesh(G.cap(0.056 * bulk * slim, 0.28), side < 0 ? skin : pants), 'body', hip).position.y = -0.56;
+    add(new THREE.Mesh(G.rbox(0.11 * bulk, 0.07, 0.21, 0.02), dark), 'body', hip).position.set(0, -0.82, -0.04);
+    e.legs.push(hip);
+  }
+
+  add(new THREE.Mesh(G.rbox(0.32 * bulk * slim, 0.16, 0.2 * bulk, 0.03), pants), 'body').position.y = 0.9;
+
+  // Torso inclinado hacia adelante (encorvado)
+  const torso = new THREE.Group();
+  torso.position.y = 0.95;
+  torso.rotation.x = -0.28;
+  body.add(torso);
+  e.torso = torso;
+
+  if (cfg.heavy) {
+    add(new THREE.Mesh(G.sph(0.19), skin), 'body', torso).position.set(0, 0.14, -0.05);
+  } else {
+    add(new THREE.Mesh(G.rbox(0.3 * slim, 0.18, 0.2, 0.04), skin), 'body', torso).position.y = 0.1;
+  }
+  add(new THREE.Mesh(G.rbox(0.4 * bulk * slim, 0.3, 0.26 * bulk, 0.05), cloth), 'body', torso).position.y = 0.32;
+  // Desgarros y manchas
+  add(new THREE.Mesh(G.box(0.12, 0.1, 0.012), blood), 'body', torso, false).position.set(0.07, 0.34, -0.133 * bulk);
+  add(new THREE.Mesh(G.box(0.08, 0.14, 0.012), blood), 'body', torso, false).position.set(-0.1, 0.24, -0.133 * bulk);
+  add(new THREE.Mesh(G.box(0.1, 0.06, 0.012), skin), 'body', torso, false).position.set(-0.04, 0.42, -0.134 * bulk);
+  add(new THREE.Mesh(G.cyl(0.05 * bulk, 0.06 * bulk, 0.1), skin), 'body', torso).position.y = 0.5;
+
+  const head = new THREE.Group();
+  head.position.set(0, 0.63, -0.02);
+  torso.add(head);
+  e.head = head;
+  add(new THREE.Mesh(G.sph(0.12, 18, 14), skin), 'head', head).scale.set(0.95, 1.06, 1.0);
+  const hairCap = add(new THREE.Mesh(G.sph(0.124, 14, 10), hair), 'head', head);
+  hairCap.scale.set(1, 0.55, 1.02);
+  hairCap.position.set(0.01, 0.05, 0.01);
+  add(new THREE.Mesh(G.box(0.05, 0.03, 0.01), blood), 'head', head, false).position.set(0.05, 0.05, -0.115);
+  const jaw = new THREE.Group();
+  jaw.position.set(0, -0.06, -0.02);
+  head.add(jaw);
+  add(new THREE.Mesh(G.rbox(0.13, 0.045, 0.11, 0.015), skin), 'head', jaw).position.set(0, -0.03, -0.03);
+  add(new THREE.Mesh(G.box(0.1, 0.03, 0.02), dark), 'head', jaw, false).position.set(0, -0.005, -0.08);
+  jaw.rotation.x = 0.25;
+  e.jaw = jaw;
+  for (const sx of [-0.045, 0.045]) {
+    add(new THREE.Mesh(G.sph(0.022, 10, 8), e.eyeMat), 'head', head, false).position.set(sx, 0.02, -0.105);
+  }
+  const eh = e._halo(head, cfg.emissive, 0.16, 0, 0.02, -0.12, false, 0.55);
+  eh.scale.set(0.2, 0.08, 1);
+
+  e.arms = [];
+  for (const side of [-1, 1]) {
+    const sh = new THREE.Group();
+    sh.position.set(0.23 * side * bulk * slim, 0.42, 0);
+    torso.add(sh);
+    add(new THREE.Mesh(G.cap(0.052 * bulk, 0.2), cloth), 'body', sh).position.y = -0.14;
+    add(new THREE.Mesh(G.cap(0.045 * bulk, 0.22), skin), 'body', sh).position.y = -0.4;
+    add(new THREE.Mesh(G.rbox(0.07 * bulk, 0.1, 0.045, 0.015), skin), 'body', sh).position.y = -0.6;
+    sh.rotation.x = 1.3;
+    sh.rotation.z = side * 0.08;
+    e.arms.push(sh);
+  }
+
+  e.gunTip.position.set(0, -0.06, -0.14);
+  head.add(e.gunTip);
+  e.centerY = 1.05;
+  e.topY = 1.95;
+}
+
+function buildVampire(e, cfg) {
+  const body = e.body;
+  const skin = e.mainMat;
+  const cloth = stdMat(cfg.cloth, 0.1, 0.6);
+  const capeMat = shared(`cape${cfg.cape}`, () => new THREE.MeshStandardMaterial({ color: cfg.cape, roughness: 0.55, metalness: 0.1, side: THREE.DoubleSide }));
+  const shirt = stdMat(0xe8e2dc, 0.0, 0.7);
+  const hair = stdMat(0x0c0a0e, 0.2, 0.4);
+  const glow = glowMat(cfg.emissive, 2.6);
+  const gold = stdMat(0xc8a040, 0.9, 0.3);
+  const add = e._add.bind(e);
+
+  e.legs = [];
+  for (const side of [-1, 1]) {
+    const hip = new THREE.Group();
+    hip.position.set(0.09 * side, 0.9, 0);
+    body.add(hip);
+    add(new THREE.Mesh(G.cap(0.055, 0.36), cloth), 'body', hip).position.y = -0.24;
+    add(new THREE.Mesh(G.cap(0.048, 0.3), cloth), 'body', hip).position.y = -0.6;
+    add(new THREE.Mesh(G.rbox(0.09, 0.06, 0.22, 0.02), hair), 'body', hip).position.set(0, -0.86, -0.05);
+    e.legs.push(hip);
+  }
+  add(new THREE.Mesh(G.rbox(0.27, 0.14, 0.18, 0.03), cloth), 'body').position.y = 0.95;
+  add(new THREE.Mesh(G.rbox(0.36, 0.44, 0.2, 0.05), cloth), 'body').position.y = 1.22;
+  add(new THREE.Mesh(G.rbox(0.11, 0.32, 0.02, 0.008), shirt), 'body').position.set(0, 1.26, -0.105);
+  const med = add(new THREE.Mesh(cachedGeo('medallion', () => new THREE.CylinderGeometry(0.03, 0.03, 0.012, 16).rotateX(Math.PI / 2)), glow), 'body', body, false);
+  med.position.set(0, 1.16, -0.12);
+  add(new THREE.Mesh(G.cyl(0.036, 0.036, 0.01, 16), gold), null, body, false).position.set(0, 1.16, -0.114);
+  e._halo(body, cfg.emissive, 0.16, 0, 1.16, -0.14, true);
+
+  // Cuello alto de la capa
+  for (const side of [-1, 1]) {
+    const col = add(new THREE.Mesh(G.rbox(0.16, 0.22, 0.015, 0.005), capeMat), 'body');
+    col.position.set(0.11 * side, 1.5, 0.05);
+    col.rotation.set(-0.25, side * 0.55, 0);
+  }
+  // Capa
+  const cape = new THREE.Group();
+  cape.position.set(0, 1.44, 0.1);
+  body.add(cape);
+  const capeGeo = cachedGeo('capeGeo', () => {
+    const g = new THREE.CylinderGeometry(0.22, 0.42, 1.25, 18, 4, true, -1.25, 2.5);
+    g.translate(0, -0.62, 0);
+    return g;
+  });
+  add(new THREE.Mesh(capeGeo, capeMat), 'body', cape);
+  e.cape = cape;
+
+  add(new THREE.Mesh(G.cyl(0.045, 0.05, 0.09), skin), 'body').position.y = 1.48;
+  const head = new THREE.Group();
+  head.position.y = 1.61;
+  body.add(head);
+  e.head = head;
+  add(new THREE.Mesh(G.sph(0.11, 18, 14), skin), 'head', head).scale.set(0.88, 1.1, 0.95);
+  const hairCap = add(new THREE.Mesh(G.sph(0.114, 14, 10), hair), 'head', head);
+  hairCap.scale.set(0.95, 0.6, 1.0);
+  hairCap.position.set(0, 0.05, 0.012);
+  for (const side of [-1, 1]) {
+    const ear = add(new THREE.Mesh(G.cone(0.02, 0.07, 6), skin), 'head', head);
+    ear.position.set(0.1 * side, 0.02, 0.01);
+    ear.rotation.z = -side * 1.2;
+    add(new THREE.Mesh(G.sph(0.018, 10, 8), e.eyeMat), 'head', head, false).position.set(0.038 * side, 0.015, -0.094);
+  }
+  const eh = e._halo(head, cfg.emissive, 0.16, 0, 0.015, -0.11, false, 0.6);
+  eh.scale.set(0.18, 0.07, 1);
+
+  e.arms = [];
+  for (const side of [-1, 1]) {
+    const sh = new THREE.Group();
+    sh.position.set(0.22 * side, 1.38, 0);
+    body.add(sh);
+    add(new THREE.Mesh(G.cap(0.046, 0.24), cloth), 'body', sh).position.y = -0.16;
+    add(new THREE.Mesh(G.cap(0.04, 0.22), cloth), 'body', sh).position.y = -0.42;
+    add(new THREE.Mesh(G.rbox(0.06, 0.085, 0.03, 0.01), skin), 'body', sh).position.y = -0.6;
+    for (const cx of [-0.018, 0, 0.018]) {
+      const claw = add(new THREE.Mesh(G.cone(0.006, 0.05, 5), shirt), null, sh, false);
+      claw.position.set(cx, -0.67, 0);
+      claw.rotation.x = Math.PI;
+    }
+    sh.rotation.x = 0.1;
+    e.arms.push(sh);
+  }
+  e.gunTip.position.set(0, 1.3, -0.3);
+  body.add(e.gunTip);
+  e.centerY = 1.15;
+  e.topY = 2.0;
+}
+
+function buildBat(e, cfg) {
+  const body = e.body;
+  const fur = e.mainMat;
+  const membrane = shared('batWing', () => new THREE.MeshStandardMaterial({ color: 0x3a2228, roughness: 0.8, metalness: 0.0, side: THREE.DoubleSide }));
+  const bone = stdMat(0x140e12, 0.2, 0.7);
+  const fang = stdMat(0xf0ece4, 0.0, 0.5);
+  const add = e._add.bind(e);
+
+  add(new THREE.Mesh(G.sph(0.09, 14, 10), fur), 'body').scale.set(0.9, 1.15, 1.0);
+  const head = new THREE.Group();
+  head.position.set(0, 0.1, -0.06);
+  body.add(head);
+  e.head = head;
+  add(new THREE.Mesh(G.sph(0.065, 14, 10), fur), 'head', head);
+  for (const side of [-1, 1]) {
+    const ear = add(new THREE.Mesh(G.cone(0.026, 0.08, 6), fur), 'head', head);
+    ear.position.set(0.035 * side, 0.07, 0.005);
+    ear.rotation.z = -side * 0.3;
+    add(new THREE.Mesh(G.sph(0.013, 8, 6), e.eyeMat), 'head', head, false).position.set(0.025 * side, 0.012, -0.055);
+    const f = add(new THREE.Mesh(G.cone(0.005, 0.022, 4), fang), null, head, false);
+    f.position.set(0.012 * side, -0.035, -0.05);
+    f.rotation.x = Math.PI;
+  }
+  e._halo(head, cfg.emissive, 0.12, 0, 0.012, -0.07, false, 0.5);
+
+  const wingGeo = cachedGeo('batWingGeo', () => {
+    const s = new THREE.Shape();
+    s.moveTo(0, 0.05);
+    s.lineTo(0.2, 0.11);
+    s.lineTo(0.44, 0.06);
+    s.lineTo(0.52, -0.08);
+    s.lineTo(0.42, -0.04);
+    s.lineTo(0.35, -0.15);
+    s.lineTo(0.25, -0.07);
+    s.lineTo(0.15, -0.14);
+    s.lineTo(0.07, -0.06);
+    s.lineTo(0, -0.07);
+    s.closePath();
+    const g = new THREE.ShapeGeometry(s);
+    g.rotateX(-Math.PI / 2);
+    return g;
+  });
+  e.wings = [];
+  for (const side of [-1, 1]) {
+    const w = new THREE.Group();
+    w.position.set(0.05 * side, 0.02, 0);
+    w.scale.x = side;
+    body.add(w);
+    add(new THREE.Mesh(wingGeo, membrane), 'body', w, false);
+    const b1 = add(new THREE.Mesh(G.cyl(0.006, 0.006, 0.45, 5), bone), null, w, false);
+    b1.rotation.z = Math.PI / 2;
+    b1.position.set(0.22, 0.002, -0.08);
+    w.userData.side = side;
+    e.wings.push(w);
+  }
+  e.legs = [];
+  e.arms = [];
+  e.gunTip.position.set(0, 0.06, -0.12);
+  body.add(e.gunTip);
+  e.centerY = 0.05;
+  e.topY = 0.35;
+}
+
+function legSegment(e, parent, from, to, radius, mat, part = 'body') {
+  const len = from.distanceTo(to);
+  const m = e._add(new THREE.Mesh(G.cyl(radius * 0.8, radius, +len.toFixed(3), 8), mat), part, parent);
+  m.position.copy(from).add(to).multiplyScalar(0.5);
+  tmpV.copy(to).sub(from).normalize();
+  m.quaternion.setFromUnitVectors(UP, tmpV);
+  return m;
+}
+
+function buildSpider(e, cfg) {
+  const body = e.body;
+  const armor = e.mainMat;
+  const accent = stdMat(cfg.accent, 0.5, 0.35);
+  const dark = darkMat(), joint = jointMat();
+  const glow = glowMat(cfg.emissive, 3.0);
+  const add = e._add.bind(e);
+
+  // Cefalotórax = zona de "cabeza"
+  const head = new THREE.Group();
+  head.position.set(0, 0.42, -0.16);
+  body.add(head);
+  e.head = head;
+  add(new THREE.Mesh(G.rbox(0.26, 0.15, 0.26, 0.05), armor), 'head', head);
+  add(new THREE.Mesh(G.rbox(0.2, 0.04, 0.2, 0.015), accent), 'head', head).position.y = 0.085;
+  const eyes = [[-0.06, 0.03], [0.06, 0.03], [-0.035, -0.005], [0.035, -0.005], [-0.09, 0.0], [0.09, 0.0]];
+  for (const [x, y] of eyes) {
+    add(new THREE.Mesh(G.sph(0.019, 8, 6), e.eyeMat), 'head', head, false).position.set(x, y, -0.13);
+  }
+  const eh = e._halo(head, cfg.emissive, 0.22, 0, 0.015, -0.15, false, 0.5);
+  eh.scale.set(0.26, 0.1, 1);
+  for (const side of [-1, 1]) {
+    const md = add(new THREE.Mesh(G.cone(0.022, 0.1, 6), dark), 'head', head);
+    md.position.set(0.045 * side, -0.06, -0.15);
+    md.rotation.set(-Math.PI / 2 - 0.5, 0, side * 0.2);
+  }
+
+  // Abdomen
+  add(new THREE.Mesh(G.sph(0.22, 18, 14), armor), 'body').position.set(0, 0.5, 0.2);
+  body.children[body.children.length - 1].scale.set(1, 0.78, 1.25);
+  add(new THREE.Mesh(G.rbox(0.07, 0.03, 0.42, 0.01), accent), 'body').position.set(0, 0.67, 0.2);
+  add(new THREE.Mesh(G.box(0.3, 0.025, 0.025), glow), null, body, false).position.set(0, 0.52, 0.47);
+  e._halo(body, cfg.emissive, 0.3, 0, 0.55, 0.48, true);
+  add(new THREE.Mesh(G.cyl(0.07, 0.09, 0.1), joint), 'body').position.set(0, 0.46, 0.0);
+  body.children[body.children.length - 1].rotation.x = Math.PI / 2;
+
+  // 8 patas
+  e.spiderLegs = [];
+  const angles = [0.8, 0.28, -0.22, -0.72];
+  const knee = new THREE.Vector3(0.22, 0.2, 0);
+  const foot = new THREE.Vector3(0.46, -0.42, 0);
+  const origin = new THREE.Vector3();
+  for (const side of [-1, 1]) {
+    for (let i = 0; i < 4; i++) {
+      const pivot = new THREE.Group();
+      pivot.position.set(side * 0.1, 0.44, -0.12 + i * 0.09);
+      const baseY = side > 0 ? angles[i] : Math.PI - angles[i];
+      pivot.rotation.y = baseY;
+      body.add(pivot);
+      legSegment(e, pivot, origin, knee, 0.024, dark);
+      legSegment(e, pivot, knee, foot, 0.018, armor);
+      e._add(new THREE.Mesh(G.sph(0.034, 10, 8), accent), 'body', pivot).position.copy(knee);
+      const tip = e._add(new THREE.Mesh(G.cone(0.016, 0.06, 6), joint), null, pivot);
+      tip.position.copy(foot);
+      tip.rotation.x = Math.PI;
+      e.spiderLegs.push({ pivot, baseY, side, i, phase: (i % 2 === 0 ? 0 : Math.PI) + (side > 0 ? 0 : Math.PI) });
+    }
+  }
+
+  if (cfg.turret) {
+    const tur = new THREE.Group();
+    tur.position.set(0, 0.62, -0.05);
+    body.add(tur);
+    add(new THREE.Mesh(G.rbox(0.13, 0.08, 0.17, 0.02), dark), 'body', tur);
+    const barrel = add(new THREE.Mesh(G.cyl(0.016, 0.016, 0.2, 10), joint), 'body', tur);
+    barrel.rotation.x = Math.PI / 2;
+    barrel.position.set(0, 0.01, -0.16);
+    add(new THREE.Mesh(G.box(0.14, 0.012, 0.1), glow), null, tur, false).position.set(0, 0.045, 0);
+    e.gunTip.position.set(0, 0.01, -0.27);
+    tur.add(e.gunTip);
+    e.turret = tur;
+  } else {
+    e.gunTip.position.set(0, -0.05, -0.2);
+    head.add(e.gunTip);
+  }
+  e.legs = [];
+  e.arms = [];
+  e.centerY = 0.45;
+  e.topY = 0.95;
+}
+
+const BUILDERS = { robot: buildRobot, zombie: buildZombie, vampire: buildVampire, bat: buildBat, spider: buildSpider };
+
+// ======================================================================= Enemigo
 export class Enemy {
   constructor(scene, position, opts = {}) {
-    const typeKey = opts.boss ? 'jefe' : (opts.type || 'soldado');
+    let typeKey = opts.type || 'soldado';
+    if (opts.boss && !ENEMY_TYPES[typeKey]?.boss) typeKey = 'jefe';
     const cfg = ENEMY_TYPES[typeKey] || ENEMY_TYPES.soldado;
 
     this.scene = scene;
@@ -118,16 +664,18 @@ export class Enemy {
     this.cfg = cfg;
     this.isBoss = !!cfg.boss;
     this.showcase = !!opts.showcase;
+    this.melee = cfg.attack === 'melee';
 
-    this.maxHp = cfg.hp;
-    this.hp = cfg.hp;
+    this.maxHp = Math.round(cfg.hp * (opts.hpMult ?? 1));
+    this.hp = this.maxHp;
     this.alive = true;
     this.removed = false;
     this.scale = cfg.scale;
-    this.stopDist = opts.stopDist ?? 3;
+    this.stopDist = this.melee ? (opts.meleeDist ?? 1.5) * (cfg.fly ? 0.8 : 1) + (cfg.heavy ? 0.3 : 0) : (opts.stopDist ?? 3);
     this.speed = (opts.speed ?? 0.7) * cfg.speedMult;
     this.damage = Math.round((opts.damage ?? 10) * cfg.dmgMult);
     this.aimTime = (opts.aimTime ?? 1.3) * cfg.aimMult;
+    this.windupTime = 0.65 * cfg.aimMult;
 
     this.state = this.showcase ? 'idle' : 'spawn';
     this.timer = 0;
@@ -143,317 +691,230 @@ export class Enemy {
     this.lockedAim = new THREE.Vector3();
     this.hitMeshes = [];
     this.debris = [];
+    this.halos = [];
+    this.revived = false;
+    this.downed = false;
+    this.teleT = 3 + Math.random() * 3;
+    this.summonT = 5 + Math.random() * 2;
+    this.leapReady = true;
+    this.leapFrom = new THREE.Vector3();
+    this.leapTo = new THREE.Vector3();
+    this.dropVel = 0;
+    this.attackAnim = 0; // 0..1 (carga), -1 (golpe)
 
-    // Materiales por enemigo
-    this.armorMat = getArmorMat(cfg.armor);
-    this.accentMat = getAccentMat(cfg.accent);
     this.emissiveColor = new THREE.Color(cfg.emissive);
-    this.visorMat = new THREE.MeshStandardMaterial({
-      color: 0x111111,
-      emissive: cfg.emissive,
-      emissiveIntensity: 2.2,
-      toneMapped: false,
-    });
-    this.coreMat = new THREE.MeshStandardMaterial({
-      color: cfg.emissive,
-      emissive: cfg.emissive,
-      emissiveIntensity: 3.0,
-      toneMapped: false,
-    });
-    this.antennaMat = new THREE.MeshStandardMaterial({
-      color: cfg.emissive,
-      emissive: cfg.emissive,
-      emissiveIntensity: 2.0,
-      toneMapped: false,
+    this.mainMat = makeMainMat(cfg);
+    this.eyeMat = new THREE.MeshStandardMaterial({
+      color: 0x111111, emissive: cfg.emissive, emissiveIntensity: 2.4, toneMapped: false, side: THREE.DoubleSide,
     });
 
     const root = new THREE.Group();
     root.position.copy(position);
     this.root = root;
-
     const body = new THREE.Group();
     body.scale.setScalar(this.scale);
     root.add(body);
     this.body = body;
-
-    const slim = cfg.slim ? 0.85 : 1.0;
-    const bulk = cfg.heavy ? 1.18 : 1.0;
-
-    const add = (mesh, part, parent = body, shadow = true) => {
-      mesh.userData = { enemy: this, part };
-      mesh.castShadow = shadow;
-      mesh.receiveShadow = shadow;
-      parent.add(mesh);
-      if (part) this.hitMeshes.push(mesh);
-      return mesh;
-    };
-
-    // Piernas articuladas
-    this.legs = [];
-    for (const side of [-1, 1]) {
-      const hip = new THREE.Group();
-      hip.position.set(0.11 * side * slim, 0.85, 0);
-      body.add(hip);
-      // Muslo
-      add(new THREE.Mesh(new THREE.CapsuleGeometry(0.062 * slim, 0.28, 4, 10), shared.dark), 'body', hip).position.y = -0.2;
-      // Rodillera
-      add(new THREE.Mesh(roundedBox(0.11 * slim, 0.1, 0.11, 0.02), this.accentMat), 'body', hip).position.set(0, -0.4, -0.02);
-      // Canilla blindada
-      add(new THREE.Mesh(roundedBox(0.12 * slim, 0.32, 0.13, 0.025), this.armorMat), 'body', hip).position.y = -0.6;
-      // Franja emisiva en pierna
-      add(new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.2, 0.14), this.coreMat), null, hip, false).position.set(0.055 * side * slim, -0.6, 0);
-      // Pie
-      add(new THREE.Mesh(roundedBox(0.12 * slim, 0.07, 0.22, 0.02), shared.dark), 'body', hip).position.set(0, -0.81, -0.04);
-      this.legs.push(hip);
-    }
-
-    // Cadera + faldón
-    add(new THREE.Mesh(roundedBox(0.32 * slim * bulk, 0.14, 0.22 * bulk, 0.02), shared.dark), 'body').position.y = 0.88;
-    add(new THREE.Mesh(roundedBox(0.34 * slim * bulk, 0.08, 0.24 * bulk, 0.015), this.accentMat), 'body').position.y = 0.92;
-
-    // Abdomen segmentado
-    add(new THREE.Mesh(roundedBox(0.28 * slim * bulk, 0.08, 0.2, 0.015), shared.joint), 'body').position.y = 1.0;
-    add(new THREE.Mesh(roundedBox(0.3 * slim * bulk, 0.08, 0.21, 0.015), shared.dark), 'body').position.y = 1.07;
-
-    // Pecho + placa pectoral + núcleo emisivo
-    const chest = add(new THREE.Mesh(roundedBox(0.44 * slim * bulk, 0.34, 0.28 * bulk, 0.03), this.armorMat), 'body');
-    chest.position.y = 1.24;
-    const plate = add(new THREE.Mesh(roundedBox(0.32 * slim * bulk, 0.2, 0.06, 0.02), this.accentMat), 'body');
-    plate.position.set(0, 1.25, -0.14 * bulk);
-
-    const coreGeo = new THREE.CylinderGeometry(0.055, 0.055, 0.03, 18);
-    coreGeo.rotateX(Math.PI / 2);
-    const coreMesh = add(new THREE.Mesh(coreGeo, this.coreMat), 'body', body, false);
-    coreMesh.position.set(0, 1.26, -0.17 * bulk);
-
-    const haloMat = new THREE.SpriteMaterial({
-      map: glowTexture('255,255,255'),
-      color: cfg.emissive,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      transparent: true,
-      opacity: 0.75,
-    });
-    this.coreHalo = new THREE.Sprite(haloMat);
-    this.coreHalo.position.set(0, 1.26, -0.19 * bulk);
-    this.coreHalo.scale.setScalar(0.26);
-    body.add(this.coreHalo);
-
-    // Mochila trasera con rejillas y luz
-    const packW = cfg.heavy ? 0.36 : 0.26;
-    const packH = cfg.heavy ? 0.34 : 0.26;
-    const pack = add(new THREE.Mesh(roundedBox(packW, packH, 0.14, 0.02), shared.dark), 'body');
-    pack.position.set(0, 1.24, 0.18 * bulk);
-    for (const sx of [-0.07, 0.07]) {
-      add(new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.14, 0.02), shared.joint), 'body').position.set(sx, 1.25, 0.25 * bulk);
-    }
-    add(new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.025, 0.02), this.coreMat), null, body, false).position.set(0, 1.36, 0.25 * bulk);
-
-    // Cuello
-    add(new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.075, 0.09, 12), shared.joint), 'body').position.y = 1.44;
-
-    // Cabeza (zona de headshot)
-    const head = new THREE.Group();
-    head.position.y = 1.58;
-    body.add(head);
-    this.head = head;
-    const helmet = add(new THREE.Mesh(new THREE.SphereGeometry(0.135, 20, 16), this.armorMat), 'head', head);
-    helmet.scale.set(0.95, 0.92, 1.05);
-    add(new THREE.Mesh(roundedBox(0.18, 0.09, 0.16, 0.02), this.accentMat), 'head', head).position.set(0, -0.05, -0.03);
-
-    // Visera curva alrededor de -Z
-    const visorGeo = new THREE.CylinderGeometry(0.138, 0.138, 0.055, 24, 1, true, Math.PI - 1.1, 2.2);
-    const visor = add(new THREE.Mesh(visorGeo, this.visorMat), 'head', head, false);
-    visor.position.set(0, 0.01, -0.01);
-    this.visorMat.side = THREE.DoubleSide;
-
-    const visorHaloMat = new THREE.SpriteMaterial({
-      map: glowTexture('255,255,255'),
-      color: cfg.emissive,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      transparent: true,
-      opacity: 0.45,
-    });
-    this.visorHalo = new THREE.Sprite(visorHaloMat);
-    this.visorHalo.position.set(0, 0.01, -0.15);
-    this.visorHalo.scale.set(0.32, 0.14, 1);
-    head.add(this.visorHalo);
-
-    // Antena
-    add(new THREE.Mesh(new THREE.CylinderGeometry(0.007, 0.009, 0.14, 6), shared.joint), null, head).position.set(0.09, 0.14, 0.02);
-    const tip = add(new THREE.Mesh(new THREE.SphereGeometry(0.016, 8, 8), this.antennaMat), null, head, false);
-    tip.position.set(0.09, 0.21, 0.02);
-
-    // Brazos y arma
-    this.arms = [];
-    for (const side of [-1, 1]) {
-      const sh = new THREE.Group();
-      sh.position.set(0.28 * side * slim * bulk, 1.35, 0);
-      body.add(sh);
-      const pauldronSize = cfg.heavy ? 0.16 : 0.11;
-      add(new THREE.Mesh(roundedBox(pauldronSize, pauldronSize, pauldronSize * 1.1, 0.025), this.accentMat), 'body', sh);
-      const upper = add(new THREE.Mesh(new THREE.CapsuleGeometry(0.048 * slim, 0.2, 4, 8), this.armorMat), 'body', sh);
-      upper.position.y = -0.17;
-      const fore = add(new THREE.Mesh(roundedBox(0.09 * slim, 0.24, 0.09 * slim, 0.02), shared.dark), 'body', sh);
-      fore.position.set(0, -0.32, -0.1);
-      fore.rotation.x = Math.PI / 2.4;
-      add(new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.16, 0.095 * slim), this.coreMat), null, sh, false).position.set(0.042 * side * slim, -0.32, -0.1);
-      add(new THREE.Mesh(roundedBox(0.06, 0.06, 0.07, 0.015), shared.joint), 'body', sh).position.set(0, -0.37, -0.23);
-      this.arms.push(sh);
-    }
-
-    const gun = new THREE.Group();
-    gun.position.set(0, -0.36, -0.3);
-    this.arms[1].add(gun);
-    add(new THREE.Mesh(roundedBox(0.065, 0.085, 0.3, 0.015), shared.gunMetal), 'body', gun);
-    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.22, 10), shared.joint);
-    barrel.rotation.x = Math.PI / 2;
-    barrel.position.set(0, 0.015, -0.22);
-    add(barrel, 'body', gun);
-    add(new THREE.Mesh(roundedBox(0.032, 0.11, 0.05, 0.008), shared.dark), 'body', gun).position.set(0, -0.07, -0.04);
-    add(new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.012, 0.22), this.coreMat), null, gun, false).position.set(0, 0.02, -0.04);
-
     this.gunTip = new THREE.Object3D();
-    this.gunTip.position.set(0, 0.015, -0.34);
-    gun.add(this.gunTip);
 
-    this.arms[0].rotation.x = -0.6;
-    this.arms[1].rotation.x = -0.2;
+    BUILDERS[cfg.model](this, cfg);
 
-    // Fogonazo del bot
-    this.muzzle = new THREE.PointLight(0xffaa44, 0, 2.5);
-    this.gunTip.add(this.muzzle);
-    const muzzleSpriteMat = new THREE.SpriteMaterial({
-      map: glowTexture('255,210,120'),
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      transparent: true,
-    });
     this.muzzleSprite = new THREE.Sprite(muzzleSpriteMat);
     this.muzzleSprite.scale.setScalar(0.24);
     this.muzzleSprite.visible = false;
     this.gunTip.add(this.muzzleSprite);
     this.muzzleT = 0;
 
-    // Láser de aviso + glow
-    const laserGeo = new THREE.CylinderGeometry(0.004, 0.004, 1, 6);
-    laserGeo.rotateX(Math.PI / 2);
-    laserGeo.translate(0, 0, 0.5);
-    this.laser = new THREE.Mesh(laserGeo, new THREE.MeshBasicMaterial({
-      color: 0xff2020, transparent: true, opacity: 0, depthWrite: false, toneMapped: false,
-    }));
-    this.laser.visible = false;
-
-    const laserGlowGeo = new THREE.CylinderGeometry(0.015, 0.015, 1, 6);
-    laserGlowGeo.rotateX(Math.PI / 2);
-    laserGlowGeo.translate(0, 0, 0.5);
-    this.laserGlow = new THREE.Mesh(laserGlowGeo, new THREE.MeshBasicMaterial({
-      color: 0xff3030, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false,
-    }));
-    this.laserGlow.visible = false;
-
-    if (!this.showcase) {
+    // Láser de aviso (solo a distancia)
+    this.laser = null;
+    this.laserGlow = null;
+    if (!this.melee && !this.showcase) {
+      const lc = cfg.laserColor ?? 0xff2020;
+      this.laser = new THREE.Mesh(laserGeo, new THREE.MeshBasicMaterial({ color: lc, transparent: true, opacity: 0, depthWrite: false, toneMapped: false }));
+      this.laserGlow = new THREE.Mesh(laserGlowGeo, new THREE.MeshBasicMaterial({
+        color: lc, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false,
+      }));
+      this.laser.visible = false;
+      this.laserGlow.visible = false;
+      if (cfg.shotWidth) { this.laser.scale.x = this.laser.scale.y = 2; }
       scene.add(this.laser);
       scene.add(this.laserGlow);
     }
 
-    // Sombra blanda auxiliar
-    const shadow = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.95 * this.scale, 0.95 * this.scale),
-      new THREE.MeshBasicMaterial({ map: shadowTexture(), transparent: true, depthWrite: false, opacity: 0.7 })
-    );
-    shadow.rotation.x = -Math.PI / 2;
+    const shadow = new THREE.Mesh(cachedGeo('shadowPlane', () => new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2)), shadowMaterial());
+    shadow.scale.set(0.95 * this.scale, 1, 0.95 * this.scale);
     shadow.position.y = 0.005;
     root.add(shadow);
     this.shadow = shadow;
 
-    // Barra de vida flotante
     if (!this.showcase) {
       this.hpGroup = new THREE.Group();
       this.hpGroup.visible = this.isBoss;
-      this.hpBg = new THREE.Sprite(new THREE.SpriteMaterial({
-        color: 0x0a0d12, transparent: true, opacity: 0.75, depthTest: false,
-      }));
+      this.hpBg = new THREE.Sprite(hpBgMat);
       this.hpBg.scale.set(0.54, 0.065, 1);
       this.hpBg.renderOrder = 30;
       this.hpGroup.add(this.hpBg);
-
-      this.hpFill = new THREE.Sprite(new THREE.SpriteMaterial({
-        color: 0x36d26b, depthTest: false,
-      }));
+      this.hpFill = new THREE.Sprite(new THREE.SpriteMaterial({ color: 0x36d26b, depthTest: false }));
       this.hpFill.center.set(0, 0.5);
       this.hpFill.position.set(-0.25, 0, 0);
       this.hpFill.scale.set(0.5, 0.04, 1);
       this.hpFill.renderOrder = 31;
       this.hpGroup.add(this.hpFill);
+      if (this.isBoss) this.hpGroup.scale.setScalar(1.6);
       scene.add(this.hpGroup);
-    }
 
-    if (!this.showcase) {
-      body.scale.set(this.scale, 0.01, this.scale);
-      this.armorMat.emissive.copy(this.emissiveColor);
-      this.armorMat.emissiveIntensity = 2.0;
+      // Aparición
+      if (cfg.spawn === 'drop') {
+        root.position.y += 2.6;
+        this.dropVel = 0;
+      } else {
+        body.scale.set(this.scale, 0.01, this.scale);
+        if (cfg.spawn === 'beam') {
+          this.mainMat.emissive.copy(this.emissiveColor);
+          this.mainMat.emissiveIntensity = 2.0;
+        }
+      }
     }
+    if (cfg.fly) this.flyBase = 1.15 + Math.random() * 0.3;
     scene.add(root);
+  }
+
+  _add(mesh, part, parent = this.body, shadow = true) {
+    mesh.userData = { enemy: this, part };
+    mesh.castShadow = shadow;
+    mesh.receiveShadow = false;
+    parent.add(mesh);
+    if (part) this.hitMeshes.push(mesh);
+    return mesh;
+  }
+
+  _halo(parent, color, size, x, y, z, pulse = false, opacity = 0.7) {
+    const s = new THREE.Sprite(haloMat(color, opacity));
+    s.position.set(x, y, z);
+    s.scale.setScalar(size);
+    s.userData.baseSize = size;
+    s.userData.pulse = pulse;
+    parent.add(s);
+    this.halos.push(s);
+    return s;
+  }
+
+  /** Altura del centro del cuerpo en el mundo. */
+  centerWorld(out = new THREE.Vector3()) {
+    out.copy(this.root.position);
+    out.y += this.centerY * this.scale;
+    return out;
+  }
+
+  get headHeight() { return this.topY * this.scale; }
+
+  get telegraphing() { return this.state === 'aim' || this.state === 'windup'; }
+
+  hideTelegraph() {
+    if (this.laser) { this.laser.visible = false; this.laserGlow.visible = false; }
+    this.eyeMat.emissive.copy(this.emissiveColor);
   }
 
   /** Animación pasiva para el menú principal. */
   idle(dt, t) {
     this.head.rotation.y = Math.sin(t * 0.9 + this.walkPhase) * 0.25;
-    this.body.position.y = Math.sin(t * 2.0 + this.walkPhase) * 0.015;
-    const pulse = 0.8 + 0.2 * Math.sin(t * 4 + this.walkPhase);
-    this.coreHalo.scale.setScalar(0.26 * pulse);
-    this.antennaMat.emissiveIntensity = Math.sin(t * 5 + this.walkPhase) > 0 ? 2.2 : 0.3;
+    this.body.position.y = Math.sin(t * 2.0 + this.walkPhase) * 0.015 + (this.cfg.fly ? 1.2 + Math.sin(t * 3) * 0.08 : 0);
+    this._pulseHalos(t);
+    this._modelAnim(dt, false, t);
   }
 
-  /** Aplica daño. Devuelve true si este disparo lo mató. */
+  _pulseHalos(t) {
+    const pulse = 0.8 + 0.2 * Math.sin(t * 4 + this.walkPhase);
+    for (const h of this.halos) if (h.userData.pulse) h.scale.setScalar(h.userData.baseSize * pulse);
+  }
+
+  /**
+   * Aplica daño. Devuelve true si este disparo lo mató.
+   * Zombis: si el golpe letal no es a la cabeza, caen y se levantan (this.justDowned = true).
+   */
   hit(amount, impulseDir = null, headshot = false) {
     if (!this.alive) return false;
-    this.hp -= amount;
     this.flash = 0.08;
     this.hpBarTimer = this.isBoss ? 9999 : 3.0;
-    if (this.hpFill) {
-      const ratio = Math.max(0, this.hp / this.maxHp);
-      this.hpFill.scale.x = Math.max(0.001, 0.5 * ratio);
-      if (ratio > 0.5) this.hpFill.material.color.setHex(0x36d26b);
-      else if (ratio > 0.25) this.hpFill.material.color.setHex(0xffd23f);
-      else this.hpFill.material.color.setHex(0xff2d2d);
+
+    if (this.downed) {
+      // En el piso: cualquier golpe lo remata
+      this.hp = 0;
+    } else {
+      this.hp -= amount;
     }
-    if (this.state === 'aim' && !this.isBoss && Math.random() < 0.35) {
+    this._updateHpBar();
+
+    if ((this.state === 'aim' || this.state === 'windup') && !this.isBoss && Math.random() < 0.35) {
       this.setState('cooldown', 0.6 + Math.random() * 0.6);
-      this.laser.visible = false;
-      this.laserGlow.visible = false;
+      this.hideTelegraph();
     }
+
     if (this.hp <= 0) {
+      if (this.cfg.revive && !this.revived && !this.downed && !headshot && !this.showcase) {
+        this.downed = true;
+        this.justDowned = true;
+        this.hp = 1;
+        this.hideTelegraph();
+        this.setState('downed', 3.2);
+        return false;
+      }
       this.alive = false;
+      this.downed = false;
       this.setState('dead', 0);
-      this.laser.visible = false;
-      this.laserGlow.visible = false;
-      this.coreHalo.visible = false;
-      this.visorHalo.visible = false;
+      this.hideTelegraph();
+      for (const h of this.halos) h.visible = false;
       if (this.hpGroup) this.hpGroup.visible = false;
-      this.visorMat.emissive.setHex(0x330000);
+      this.eyeMat.emissive.setHex(0x220000);
       this._pendingBreak = { impulseDir: impulseDir ? impulseDir.clone() : null, headshot };
       return true;
+    }
+
+    // Vampiros: a veces esquivan desvaneciéndose
+    if (this.cfg.teleport && this.cfg.model === 'vampire' && !this.isBoss && Math.random() < 0.18 && this.state !== 'spawn') {
+      this.teleT = 0;
     }
     return false;
   }
 
+  _updateHpBar() {
+    if (!this.hpFill) return;
+    const ratio = Math.max(0, this.hp / this.maxHp);
+    this.hpFill.scale.x = Math.max(0.001, 0.5 * ratio);
+    if (ratio > 0.5) this.hpFill.material.color.setHex(0x36d26b);
+    else if (ratio > 0.25) this.hpFill.material.color.setHex(0xffd23f);
+    else this.hpFill.material.color.setHex(0xff2d2d);
+  }
+
   breakApart(impulseDir, headshot, floorY = 0, fx = null) {
+    this.shadow.visible = false;
+    const style = this.cfg.death;
+    this.centerWorld(tmpV);
+
+    if (style === 'ash') {
+      // Se deshace en cenizas: sin escombros
+      if (fx) {
+        fx.mist(this.root.position, this.cfg.blood ?? 0x7a0010, this.topY * this.scale, 18);
+        fx.impact(tmpV, this.cfg.emissive, 0.4 * this.scale);
+      }
+      return;
+    }
+
     const meshes = [];
     this.body.traverse(o => { if (o.isMesh) meshes.push(o); });
     const headSet = new Set();
     this.head.traverse(o => { if (o.isMesh) headSet.add(o); });
+    const gore = style === 'gore';
 
     for (const m of meshes) {
       this.scene.attach(m);
+      m.castShadow = false;
       const isHead = headSet.has(m);
-      const sp = 1.5 + Math.random() * 2.5;
+      const sp = (gore ? 1.0 : 1.5) + Math.random() * (gore ? 1.6 : 2.5);
       const ang = Math.random() * Math.PI * 2;
       const vel = new THREE.Vector3(
         Math.cos(ang) * sp,
-        (isHead && headshot ? 4.2 : 2.0) + Math.random() * 2.2,
+        (isHead && headshot ? 4.2 : gore ? 1.4 : 2.0) + Math.random() * 2.0,
         Math.sin(ang) * sp
       );
       if (impulseDir) vel.addScaledVector(impulseDir, 2.2);
@@ -465,22 +926,23 @@ export class Enemy {
         floorY,
       });
     }
-    this.shadow.visible = false;
 
     if (fx) {
-      tmpV.copy(this.root.position);
-      tmpV.y += 1.0 * this.scale;
-      fx.impact(tmpV, this.cfg.emissive, 0.45 * this.scale);
-      for (let i = 0; i < 6; i++) {
-        fx.smoke.emit({
-          pos: tmpV,
-          vel: { x: (Math.random() - 0.5) * 1.5, y: 0.8 + Math.random() * 1.2, z: (Math.random() - 0.5) * 1.5 },
-          color: 0x444850,
-          size: 0.2,
-          sizeEnd: 0.7,
-          life: 0.7 + Math.random() * 0.4,
-          alphaStart: 0.45,
-        });
+      if (gore) {
+        fx.blood(tmpV, this.cfg.blood ?? 0x5a0606, 26, 0.07 * this.scale);
+        if (headshot) {
+          this.head.getWorldPosition(tmpV2);
+          fx.blood(tmpV2, this.cfg.blood ?? 0x5a0606, 18, 0.06);
+        }
+      } else {
+        fx.impact(tmpV, this.cfg.emissive, 0.45 * this.scale);
+        for (let i = 0; i < 6; i++) {
+          fx.smoke.emit({
+            pos: tmpV,
+            vel: { x: (Math.random() - 0.5) * 1.5, y: 0.8 + Math.random() * 1.2, z: (Math.random() - 0.5) * 1.5 },
+            color: 0x444850, size: 0.2, sizeEnd: 0.7, life: 0.7 + Math.random() * 0.4, alphaStart: 0.45,
+          });
+        }
       }
     }
   }
@@ -489,16 +951,18 @@ export class Enemy {
 
   update(dt, ctx) {
     const root = this.root;
+    const cfg = this.cfg;
     this.timer -= dt;
     const floorY = ctx.floorY ?? 0;
+    const now = performance.now() * 0.001;
 
     if (this._pendingBreak) {
       const b = this._pendingBreak;
       this._pendingBreak = null;
       this.breakApart(b.impulseDir, b.headshot, floorY, ctx.fx);
+      if (cfg.explode) ctx.onDeathExplode?.(this);
     }
 
-    if (this.muzzle.intensity > 0) this.muzzle.intensity = Math.max(0, this.muzzle.intensity - dt * 60);
     if (this.muzzleT > 0) {
       this.muzzleT -= dt;
       if (this.muzzleT <= 0) this.muzzleSprite.visible = false;
@@ -506,6 +970,16 @@ export class Enemy {
 
     if (this.state === 'dead') {
       this.deathT += dt;
+      if (cfg.death === 'ash') {
+        const k = Math.min(1, this.deathT / 0.6);
+        this.body.scale.set(this.scale * (1 - k * 0.6), this.scale * Math.max(0.01, 1 - k), this.scale * (1 - k * 0.6));
+        if (ctx.fx && this.deathT < 0.7) {
+          ctx.fx.ash(root.position, this.topY * this.scale * (1 - k));
+          ctx.fx.ash(root.position, this.topY * this.scale * (1 - k));
+        }
+        if (this.deathT >= 0.75) this.dispose();
+        return;
+      }
       const shrink = this.deathT > 1.6 ? Math.max(0.001, 1 - (this.deathT - 1.6) / 0.6) : 1;
       for (const d of this.debris) {
         d.vel.y -= 9.8 * dt;
@@ -526,82 +1000,146 @@ export class Enemy {
       return;
     }
 
-    // Destello de impacto o holograma de spawn
+    // Destello de impacto
     if (this.flash > 0) {
       this.flash -= dt;
-      this.armorMat.emissive.setHex(this.flash > 0 ? 0xffffff : 0x000000);
-      this.armorMat.emissiveIntensity = this.flash > 0 ? 0.9 : 0;
+      this.mainMat.emissive.setHex(this.flash > 0 ? 0xffffff : 0x000000);
+      this.mainMat.emissiveIntensity = this.flash > 0 ? 0.9 : 0;
     } else if (this.state !== 'spawn') {
-      this.armorMat.emissiveIntensity = 0;
+      this.mainMat.emissiveIntensity = 0;
     }
 
-    // Pulso del núcleo y antena
-    const now = performance.now() * 0.001;
-    const pulse = 0.8 + 0.2 * Math.sin(now * 4 + this.walkPhase);
-    this.coreHalo.scale.setScalar(0.26 * pulse);
-    this.antennaMat.emissiveIntensity = Math.sin(now * 6 + this.walkPhase) > 0 ? 2.2 : 0.3;
+    this._pulseHalos(now);
 
-    // Barra de vida mirando a cámara
     if (this.hpGroup) {
       if (!this.isBoss && this.hpBarTimer > 0) this.hpBarTimer -= dt;
       this.hpGroup.visible = this.isBoss || this.hpBarTimer > 0;
       if (this.hpGroup.visible && ctx.camera) {
-        this.hpGroup.position.set(root.position.x, root.position.y + 2.0 * this.scale, root.position.z);
+        this.hpGroup.position.set(root.position.x, root.position.y + (this.topY + 0.15) * this.scale, root.position.z);
         this.hpGroup.quaternion.copy(ctx.camera.quaternion);
       }
+    }
+
+    // Vuelo (murciélagos)
+    if (cfg.fly && this.state !== 'spawn') {
+      const targetY = floorY + this.flyBase + Math.sin(now * 3 + this.walkPhase) * 0.12;
+      root.position.y += (targetY - root.position.y) * Math.min(1, dt * 3);
+      const h = root.position.y - floorY;
+      this.shadow.position.y = -h + 0.005;
+      const s = 0.6 * Math.max(0.3, 1 - h * 0.35);
+      this.shadow.scale.set(s, 1, s);
     }
 
     // Mirar al jugador
     tmpV.copy(ctx.playerPos).sub(root.position);
     tmpV.y = 0;
     const dist = tmpV.length();
-    const targetYaw = Math.atan2(-tmpV.x, -tmpV.z);
-    let dy = targetYaw - root.rotation.y;
-    dy = Math.atan2(Math.sin(dy), Math.cos(dy));
-    root.rotation.y += dy * Math.min(1, dt * 6);
+    if (this.state !== 'downed' && this.state !== 'rising') {
+      const targetYaw = Math.atan2(-tmpV.x, -tmpV.z);
+      let dy = targetYaw - root.rotation.y;
+      dy = Math.atan2(Math.sin(dy), Math.cos(dy));
+      root.rotation.y += dy * Math.min(1, dt * 6);
+    }
 
     const headH = ctx.playerPos.y - root.position.y;
-    const pitch = Math.atan2(headH - 1.3 * this.scale, Math.max(dist, 0.5));
-    this.arms[1].rotation.x = THREE.MathUtils.lerp(
-      this.arms[1].rotation.x,
-      this.state === 'aim' ? pitch : -0.2,
-      Math.min(1, dt * 8)
-    );
-    this.head.rotation.x = pitch * 0.45;
+    const pitch = Math.atan2(headH - this.centerY * 1.2 * this.scale, Math.max(dist, 0.5));
+    if (cfg.model === 'robot') {
+      this.arms[1].rotation.x = THREE.MathUtils.lerp(this.arms[1].rotation.x, this.state === 'aim' ? pitch : -0.2, Math.min(1, dt * 8));
+      this.head.rotation.x = pitch * 0.45;
+    } else if (cfg.model === 'spider' && this.turret) {
+      this.turret.rotation.x = THREE.MathUtils.lerp(this.turret.rotation.x, this.state === 'aim' ? -pitch : 0, Math.min(1, dt * 8));
+    }
+
+    // Habilidades: invocar y teletransporte
+    const active = this.state === 'approach' || this.state === 'cooldown';
+    if (cfg.summon && active) {
+      this.summonT -= dt;
+      if (this.summonT <= 0) {
+        this.summonT = 6.5 + Math.random() * 2;
+        ctx.spawnMinion?.(cfg.summon, root.position, 2);
+      }
+    }
+    if (cfg.teleport && active) {
+      this.teleT -= dt;
+      if (this.teleT <= 0 && dist > this.stopDist * 0.8) {
+        this.teleT = (this.isBoss ? 4 : 3.5) + Math.random() * 3;
+        this.setState('blinkOut', 0.22);
+        ctx.onTeleport?.(this, root.position);
+      }
+    }
 
     let walking = false;
 
     switch (this.state) {
       case 'spawn': {
+        if (cfg.spawn === 'drop') {
+          this.dropVel -= 9.8 * dt;
+          root.position.y += this.dropVel * dt;
+          if (root.position.y <= floorY) {
+            root.position.y = floorY;
+            ctx.onLand?.(this);
+            this.setState('approach', 0.6 + Math.random());
+          }
+          break;
+        }
         this.spawnT += dt;
-        const k = Math.min(1, this.spawnT / 0.5);
+        const dur = cfg.spawn === 'rise' ? 0.9 : 0.5;
+        const k = Math.min(1, this.spawnT / dur);
         this.body.scale.set(this.scale, Math.max(0.01, k) * this.scale, this.scale);
-        this.armorMat.emissive.copy(this.emissiveColor);
-        this.armorMat.emissiveIntensity = (1 - k) * 2.0;
+        if (cfg.spawn === 'beam') {
+          this.mainMat.emissive.copy(this.emissiveColor);
+          this.mainMat.emissiveIntensity = (1 - k) * 2.0;
+        }
         if (k >= 1) {
-          this.armorMat.emissiveIntensity = 0;
-          this.setState('approach', 1.2 + Math.random() * 2.0);
+          this.mainMat.emissiveIntensity = 0;
+          this.setState('approach', this.melee ? 0.3 : 1.2 + Math.random() * 2.0);
         }
         break;
       }
       case 'approach': {
-        if (dist > this.stopDist) {
+        const range = this.stopDist;
+        if (dist > range) {
           tmpV.normalize();
-          root.position.addScaledVector(tmpV, this.speed * dt);
-          if (this.cfg.zigzag) {
+          let sp = this.speed;
+          if (this.melee && dist < range + 2) sp *= 0.8;
+          root.position.addScaledVector(tmpV, sp * dt);
+          if (cfg.zigzag && dist > range + 1.2) {
             this.zigzagPhase += dt * 3;
             tmpSide.set(-tmpV.z, 0, tmpV.x);
             root.position.addScaledVector(tmpSide, Math.sin(this.zigzagPhase) * this.speed * 0.9 * dt);
           }
           walking = true;
+          // Salto de araña
+          if (cfg.lunge && this.leapReady && dist < 3.4 * (ctx.distScale ?? 1) && dist > range + 0.6) {
+            this.leapReady = false;
+            this.leapFrom.copy(root.position);
+            this.leapTo.copy(root.position).addScaledVector(tmpV, dist - range);
+            this.leapTo.y = floorY;
+            this.setState('leap', 0.42);
+            ctx.onLeap?.(this);
+          }
         }
-        if (this.timer <= 0) this.startAim(ctx);
+        if (this.melee) {
+          if (dist <= range + 0.3 && this.timer <= 0) this.startWindup(ctx);
+        } else if (this.timer <= 0) {
+          this.startAim(ctx);
+        }
+        break;
+      }
+      case 'leap': {
+        const k = 1 - Math.max(0, this.timer) / 0.42;
+        root.position.lerpVectors(this.leapFrom, this.leapTo, k);
+        root.position.y = floorY + Math.sin(k * Math.PI) * 0.55 * this.scale;
+        if (this.timer <= 0) {
+          root.position.y = floorY;
+          this.startWindup(ctx, 0.25);
+        }
         break;
       }
       case 'aim': {
         this.updateLaser(ctx);
         if (this.timer <= 0) {
-          this.burstLeft = this.cfg.burst;
+          this.burstLeft = cfg.burst || 1;
           this.burstTimer = 0;
           this.burstDidHit = this.computeHit(ctx);
           this.fireOne(ctx);
@@ -617,23 +1155,166 @@ export class Enemy {
         }
         break;
       }
+      case 'windup': {
+        const k = 1 - Math.max(0, this.timer) / this.windupTime;
+        this.attackAnim = k;
+        const blink = k > 0.6 ? (Math.sin(k * 60) > 0 ? 1 : 0.4) : 1;
+        this.eyeMat.emissiveIntensity = 2.4 + 3 * k * blink;
+        if (this.timer <= 0) {
+          // Golpe: en AR se puede esquivar alejándose
+          const reach = this.stopDist + 0.75 * this.scale;
+          const hit = ctx.dodgeable ? dist <= reach : Math.random() < 0.85;
+          ctx.onMelee?.(this, hit);
+          this.attackAnim = -1;
+          this.eyeMat.emissiveIntensity = 2.4;
+          this.eyeMat.emissive.copy(this.emissiveColor);
+          this.setState('strike', 0.28);
+        }
+        break;
+      }
+      case 'strike': {
+        if (this.timer <= 0) {
+          this.attackAnim = 0;
+          this.leapReady = true;
+          this.setState('cooldown', (cfg.heavy ? 1.4 : 0.9) + Math.random() * 0.8);
+        }
+        break;
+      }
       case 'cooldown': {
-        if (this.timer <= 0) this.setState('approach', 1.2 + Math.random() * 2.2);
+        if (this.melee && dist > this.stopDist + 0.4) {
+          tmpV.normalize();
+          root.position.addScaledVector(tmpV, this.speed * 0.7 * dt);
+          walking = true;
+        }
+        if (this.timer <= 0) this.setState('approach', this.melee ? 0 : 1.2 + Math.random() * 2.2);
+        break;
+      }
+      case 'downed': {
+        const k = Math.min(1, (3.2 - this.timer) / 0.35);
+        this.body.rotation.x = -1.45 * k;
+        this.eyeMat.emissiveIntensity = 0.4;
+        if (this.timer <= 0) {
+          this.setState('rising', 0.9);
+          ctx.onRise?.(this);
+        }
+        break;
+      }
+      case 'rising': {
+        const k = 1 - Math.max(0, this.timer) / 0.9;
+        this.body.rotation.x = -1.45 * (1 - k);
+        if (this.timer <= 0) {
+          this.body.rotation.x = 0;
+          this.downed = false;
+          this.revived = true;
+          this.hp = Math.round(this.maxHp * 0.5);
+          this._updateHpBar();
+          this.eyeMat.emissiveIntensity = 2.4;
+          this.setState('approach', 0.3);
+        }
+        break;
+      }
+      case 'blinkOut': {
+        const k = 1 - Math.max(0, this.timer) / 0.22;
+        this.body.scale.set(this.scale * (1 - k * 0.9), this.scale * (1 + k * 0.4), this.scale * (1 - k * 0.9));
+        if (this.timer <= 0) {
+          const to = ctx.teleportPos?.(this);
+          if (to) { root.position.x = to.x; root.position.z = to.z; if (!cfg.fly) root.position.y = floorY; }
+          ctx.onTeleportIn?.(this, root.position);
+          this.setState('blinkIn', 0.22);
+        }
+        break;
+      }
+      case 'blinkIn': {
+        const k = 1 - Math.max(0, this.timer) / 0.22;
+        this.body.scale.set(this.scale * (0.1 + k * 0.9), this.scale * (1.4 - k * 0.4), this.scale * (0.1 + k * 0.9));
+        if (this.timer <= 0) {
+          this.body.scale.setScalar(this.scale);
+          this.setState('approach', this.melee ? 0.2 : 0.5 + Math.random());
+        }
         break;
       }
     }
 
-    if (walking) {
-      this.walkPhase += dt * this.speed * 9;
-      const sw = Math.sin(this.walkPhase) * 0.5;
-      this.legs[0].rotation.x = sw;
-      this.legs[1].rotation.x = -sw;
-      this.arms[0].rotation.x = -0.6 - sw * 0.4;
-      this.body.position.y = Math.abs(Math.cos(this.walkPhase)) * 0.03;
-    } else {
-      this.legs[0].rotation.x *= 0.85;
-      this.legs[1].rotation.x *= 0.85;
-      this.body.position.y *= 0.85;
+    this._modelAnim(dt, walking, now);
+  }
+
+  /** Animación propia de cada modelo. */
+  _modelAnim(dt, walking, now) {
+    const m = this.cfg.model;
+    const k = Math.min(1, dt * 10);
+
+    if (walking) this.walkPhase += dt * this.speed * (m === 'spider' ? 16 : m === 'zombie' ? 7 : 9);
+
+    if (m === 'robot') {
+      if (walking) {
+        const sw = Math.sin(this.walkPhase) * 0.5;
+        this.legs[0].rotation.x = sw;
+        this.legs[1].rotation.x = -sw;
+        this.arms[0].rotation.x = -0.6 - sw * 0.4;
+        this.body.position.y = Math.abs(Math.cos(this.walkPhase)) * 0.03;
+      } else {
+        this.legs[0].rotation.x *= 0.85;
+        this.legs[1].rotation.x *= 0.85;
+        this.body.position.y *= 0.85;
+      }
+    } else if (m === 'zombie') {
+      if (walking) {
+        const sw = Math.sin(this.walkPhase) * 0.42;
+        this.legs[0].rotation.x = sw;
+        this.legs[1].rotation.x = -sw * 0.8;
+        this.torso.rotation.z = Math.sin(this.walkPhase) * 0.09;
+        this.body.position.y = Math.abs(Math.cos(this.walkPhase)) * 0.025;
+      } else {
+        this.legs[0].rotation.x *= 0.85;
+        this.legs[1].rotation.x *= 0.85;
+      }
+      this.head.rotation.z = Math.sin(now * 1.3 + this.walkPhase) * 0.18;
+      let armX = 1.3 + Math.sin(now * 2 + this.walkPhase) * 0.1;
+      let lean = -0.28;
+      let jaw = 0.25 + Math.max(0, Math.sin(now * 5 + this.walkPhase)) * 0.15;
+      if (this.state === 'windup') { armX = 1.3 + this.attackAnim * 1.3; lean = -0.1; jaw = 0.6; }
+      else if (this.state === 'strike') { armX = 0.5; lean = -0.55; jaw = 0.5; }
+      else if (this.state === 'aim') { lean = 0.05; jaw = 0.3 + (1 - Math.max(0, this.timer) / this.aimTime) * 0.5; }
+      for (let i = 0; i < 2; i++) {
+        const target = armX + (i === 0 ? Math.sin(now * 3) * 0.05 : 0);
+        this.arms[i].rotation.x += (target - this.arms[i].rotation.x) * (this.state === 'strike' ? Math.min(1, dt * 25) : k);
+      }
+      this.torso.rotation.x += (lean - this.torso.rotation.x) * k;
+      this.jaw.rotation.x += (jaw - this.jaw.rotation.x) * k;
+    } else if (m === 'vampire') {
+      if (walking) {
+        const sw = Math.sin(this.walkPhase) * 0.3;
+        this.legs[0].rotation.x = sw;
+        this.legs[1].rotation.x = -sw;
+      } else {
+        this.legs[0].rotation.x *= 0.85;
+        this.legs[1].rotation.x *= 0.85;
+      }
+      this.body.position.y = Math.sin(now * 2 + this.walkPhase) * 0.02;
+      let armX = 0.1, capeX = 0.12 + (walking ? 0.15 : 0) + Math.sin(now * 2.5 + this.walkPhase) * 0.06, capeS = 1;
+      if (this.state === 'windup') { armX = 0.4 + this.attackAnim * 1.2; capeS = 1 + this.attackAnim * 0.5; capeX = 0.35; }
+      else if (this.state === 'strike') { armX = 1.4; capeS = 1.4; capeX = 0.4; }
+      for (const a of this.arms) a.rotation.x += (armX - a.rotation.x) * (this.state === 'strike' ? Math.min(1, dt * 25) : k);
+      this.cape.rotation.x += (capeX - this.cape.rotation.x) * k;
+      this.cape.scale.x += (capeS - this.cape.scale.x) * k;
+    } else if (m === 'bat') {
+      const flapSpeed = this.state === 'windup' ? 26 : 16;
+      const flap = Math.sin(now * flapSpeed + this.walkPhase) * 0.75;
+      for (const w of this.wings) w.rotation.z = w.userData.side * flap;
+      this.body.rotation.x = this.state === 'strike' ? -0.6 : this.state === 'windup' ? 0.3 : 0;
+    } else if (m === 'spider') {
+      for (const L of this.spiderLegs) {
+        if (walking) {
+          const ph = this.walkPhase + L.phase;
+          L.pivot.rotation.y = L.baseY + Math.sin(ph) * 0.28;
+          L.pivot.rotation.z = Math.max(0, Math.cos(ph)) * 0.3;
+        } else {
+          L.pivot.rotation.y += (L.baseY - L.pivot.rotation.y) * k;
+          L.pivot.rotation.z *= 0.85;
+        }
+      }
+      this.head.rotation.x = this.state === 'windup' ? -0.25 * this.attackAnim : this.state === 'strike' ? 0.35 : 0;
+      this.body.position.y = walking ? Math.abs(Math.sin(this.walkPhase * 2)) * 0.02 : this.body.position.y * 0.85;
     }
   }
 
@@ -641,24 +1322,30 @@ export class Enemy {
     this.setState('aim', this.aimTime);
     this.lockedAim.copy(ctx.playerPos);
     this.lockedAim.y -= 0.1;
-    this.laser.visible = true;
-    this.laserGlow.visible = true;
-    this.visorMat.emissive.setHex(0xff2020);
+    if (this.laser) { this.laser.visible = true; this.laserGlow.visible = true; }
+    this.eyeMat.emissive.setHex(this.cfg.laserColor ?? 0xff2020);
     ctx.onAimStart?.(this);
   }
 
+  startWindup(ctx, time = null) {
+    this.setState('windup', time ?? this.windupTime);
+    this.attackAnim = 0;
+    this.eyeMat.emissive.setHex(0xff2020);
+    ctx.onWindup?.(this);
+  }
+
   updateLaser(ctx) {
+    if (!this.laser) return;
     const progress = 1 - Math.max(0, this.timer) / this.aimTime;
     this.gunTip.getWorldPosition(tmpV2);
     const target = ctx.dodgeable ? this.lockedAim : tmpV.copy(ctx.playerPos).setY(ctx.playerPos.y - 0.1);
     const dist = tmpV2.distanceTo(target);
     this.laser.position.copy(tmpV2);
     this.laser.lookAt(target);
-    this.laser.scale.set(1, 1, dist);
+    this.laser.scale.z = dist;
     this.laserGlow.position.copy(tmpV2);
     this.laserGlow.lookAt(target);
-    this.laserGlow.scale.set(1, 1, dist);
-
+    this.laserGlow.scale.z = dist;
     const blink = progress > 0.7 ? (Math.sin(progress * 80) > 0 ? 1 : 0.3) : 1;
     const op = (0.25 + progress * 0.6) * blink;
     this.laser.material.opacity = op;
@@ -675,15 +1362,17 @@ export class Enemy {
   }
 
   fireOne(ctx) {
-    this.laser.visible = false;
-    this.laserGlow.visible = false;
-    this.visorMat.emissive.copy(this.emissiveColor);
-    this.muzzle.intensity = 6;
+    if (this.laser) { this.laser.visible = false; this.laserGlow.visible = false; }
+    this.eyeMat.emissive.copy(this.emissiveColor);
     this.muzzleSprite.visible = true;
     this.muzzleT = 0.05;
-
-    const factor = this.cfg.burst > 1 ? 0.45 : 1;
-    const hit = this.cfg.burst > 1 ? this.computeHit(ctx) : this.burstDidHit;
+    if (ctx.fx) {
+      this.gunTip.getWorldPosition(tmpV2);
+      ctx.fx.flashLight(tmpV2, this.cfg.shotColor ?? 0xffaa44, 5, 3, 0.06);
+    }
+    const multi = (this.cfg.burst || 1) > 1;
+    const factor = multi ? 0.45 : 1;
+    const hit = multi ? this.computeHit(ctx) : this.burstDidHit;
     ctx.onFire?.(this, hit, factor);
 
     this.burstLeft--;
@@ -696,30 +1385,19 @@ export class Enemy {
     if (this.removed) return;
     this.removed = true;
     this.scene.remove(this.root);
-    this.scene.remove(this.laser);
-    this.scene.remove(this.laserGlow);
+    if (this.laser) {
+      this.scene.remove(this.laser);
+      this.scene.remove(this.laserGlow);
+      this.laser.material.dispose();
+      this.laserGlow.material.dispose();
+    }
     if (this.hpGroup) {
       this.scene.remove(this.hpGroup);
-      this.hpBg.material.dispose();
       this.hpFill.material.dispose();
     }
-    for (const d of this.debris) {
-      this.scene.remove(d.mesh);
-      if (d.mesh.geometry && !d.mesh.geometry.userData?.shared) d.mesh.geometry.dispose();
-    }
-    this.root.traverse(o => {
-      if (o.isMesh && o.geometry && !o.geometry.userData?.shared) o.geometry.dispose();
-    });
-    this.laser.geometry.dispose();
-    this.laser.material.dispose();
-    this.laserGlow.geometry.dispose();
-    this.laserGlow.material.dispose();
-    this.muzzleSprite.material.dispose();
-    this.coreHalo.material.dispose();
-    this.visorHalo.material.dispose();
-    this.visorMat.dispose();
-    this.coreMat.dispose();
-    this.antennaMat.dispose();
-    this.armorMat.dispose();
+    for (const d of this.debris) this.scene.remove(d.mesh);
+    // Geometrías compartidas en caché: no se liberan. Solo los materiales propios.
+    this.mainMat.dispose();
+    this.eyeMat.dispose();
   }
 }

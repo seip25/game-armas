@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0b0f14">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <title>Game Armas · Modo offline</title>
+  <title>Game Armas</title>
   <link rel="manifest" href="manifest.json">
   <link rel="apple-touch-icon" href="icons/icon-192.png">
   <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
@@ -32,6 +32,10 @@
 
       <h2>Elegí tu arma</h2>
       <div id="weapon-list" class="weapon-list"></div>
+
+      <h2>Enemigos</h2>
+      <div id="theme-list" class="chip-list"></div>
+      <p id="theme-desc" class="hint theme-desc"></p>
 
       <div id="panel-offline">
         <h2>Modo de cámara</h2>
@@ -67,11 +71,21 @@
         <h2>Crear sala</h2>
         <div class="online-row">
           <select id="create-mode" aria-label="Modo online">
-            <option value="1v1">1 vs 1 (a 5)</option>
-            <option value="teams">Equipos (a 10)</option>
-            <option value="ffa">Todos vs todos (a 8)</option>
+            <optgroup label="Contra personas (cámara)">
+              <option value="1v1">1 vs 1 (a 5)</option>
+              <option value="teams">Equipos (a 10)</option>
+              <option value="ffa">Todos vs todos (a 8)</option>
+            </optgroup>
+            <optgroup label="Contra bots (cada uno en su lugar)">
+              <option value="race">Carrera: quién mata más</option>
+              <option value="horde">Horda cooperativa</option>
+            </optgroup>
           </select>
           <input id="create-pass" type="text" maxlength="24" placeholder="Contraseña (opcional)">
+        </div>
+        <div class="online-row" id="create-bots-row" hidden>
+          <select id="create-extra" aria-label="Duración o tamaño de horda"></select>
+          <p class="hint mini" id="create-bots-hint"></p>
         </div>
         <button id="create-room-btn" class="big-btn small-pad">CREAR SALA</button>
 
@@ -102,6 +116,14 @@
       </div>
       <p id="lobby-mode" class="sub"></p>
 
+      <div id="lobby-settings" hidden>
+        <h2>Configuración</h2>
+        <div class="online-row">
+          <select id="lobby-theme" aria-label="Enemigos"></select>
+          <select id="lobby-extra" aria-label="Duración o tamaño"></select>
+        </div>
+      </div>
+
       <div id="lobby-team-row" class="tabs" hidden>
         <button type="button" class="tab team-red" data-team="red">Equipo Rojo</button>
         <button type="button" class="tab team-blue" data-team="blue">Equipo Azul</button>
@@ -130,6 +152,7 @@
       <button id="exit-btn" class="small-btn" aria-label="Salir">✕</button>
     </div>
 
+    <div id="coop-board" hidden></div>
     <div id="killfeed"></div>
     <div id="streak"></div>
 
@@ -169,6 +192,7 @@
         <p class="sub" id="go-sub">Llegaste a la oleada <b id="go-wave">1</b></p>
         <p class="score-big"><b id="go-score">0</b> puntos</p>
         <p class="sub" id="go-detail"></p>
+        <ol id="go-rank" class="rank-list" hidden></ol>
         <p class="sub" id="go-streak"></p>
         <button id="retry-btn" class="big-btn">JUGAR DE NUEVO</button>
         <button id="back-lobby-btn" class="big-btn" hidden>VOLVER AL LOBBY</button>

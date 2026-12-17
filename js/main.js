@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { WEAPONS, buildWeaponModel, renderWeaponPreviews } from './weapons.js';
-import { Enemy, ENEMY_TYPES } from './enemies.js';
+import { Enemy, ENEMY_TYPES, THEMES, pickEnemyType, pickBossType } from './enemies.js';
 import { FX } from './fx.js';
 import { LookController, requestOrientationPermission } from './look.js';
 import { initAudio, sfx, vibrate } from './audio.js';
@@ -36,6 +36,10 @@ const ui = {
   goWave: $('go-wave'), goScore: $('go-score'),
   goDetail: $('go-detail'), goStreak: $('go-streak'),
   retry: $('retry-btn'), backLobbyBtn: $('back-lobby-btn'), backMenu: $('menu-btn'),
+  themeList: $('theme-list'), themeDesc: $('theme-desc'),
+  createBotsRow: $('create-bots-row'), createExtra: $('create-extra'), createBotsHint: $('create-bots-hint'),
+  lobbySettings: $('lobby-settings'), lobbyTheme: $('lobby-theme'), lobbyExtra: $('lobby-extra'),
+  coopBoard: $('coop-board'), goRank: $('go-rank'),
 };
 
 // ---------------------------------------------------------------- Escena
@@ -55,7 +59,8 @@ scene.add(camera);
 scene.environment = createEnvTexture(renderer);
 scene.environmentIntensity = 0.9;
 
-scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 0.6));
+const hemi = new THREE.HemisphereLight(0xffffff, 0x445566, 0.6);
+scene.add(hemi);
 const sun = new THREE.DirectionalLight(0xffffff, 2.5);
 sun.position.set(4, 10, 3);
 sun.castShadow = true;
@@ -85,17 +90,21 @@ const arena = createArena(renderer);
 scene.add(arena);
 scene.fog = arena.userData.fog;
 
-// Showcase del menú (3 bots haciendo idle detrás de la tarjeta)
+// Showcase del menú (3 enemigos del tema elegido haciendo idle detrás de la tarjeta)
 const showcaseGroup = new THREE.Group();
 scene.add(showcaseGroup);
-const showcaseBots = [
-  new Enemy(showcaseGroup, new THREE.Vector3(0, 0, 0), { type: 'soldado', showcase: true }),
-  new Enemy(showcaseGroup, new THREE.Vector3(-1.45, 0, -0.5), { type: 'explorador', showcase: true }),
-  new Enemy(showcaseGroup, new THREE.Vector3(1.55, 0, -0.6), { type: 'pesado', showcase: true }),
-];
-showcaseBots[0].root.rotation.y = Math.PI;
-showcaseBots[1].root.rotation.y = Math.PI - 0.25;
-showcaseBots[2].root.rotation.y = Math.PI + 0.25;
+let showcaseBots = [];
+function buildShowcase(themeKey) {
+  for (const b of showcaseBots) b.dispose();
+  const types = (THEMES[themeKey] || THEMES.zombis).showcase;
+  const spots = [[0, 0, 0, Math.PI], [-1.45, 0, -0.5, Math.PI - 0.25], [1.55, 0, -0.6, Math.PI + 0.25]];
+  showcaseBots = types.map((t, i) => {
+    const [x, y, z, ry] = spots[i];
+    const e = new Enemy(showcaseGroup, new THREE.Vector3(x, y, z), { type: t, showcase: true });
+    e.root.rotation.y = ry;
+    return e;
+  });
+}
 
 // Retícula de detección de piso (AR)
 const reticle = new THREE.Mesh(
@@ -156,7 +165,12 @@ const state = {
   scanTimer: 0,
   onlineAlive: true,
   roomPass: '',
+  theme: localStorage.getItem('ga_theme') || 'zombis',
+  coop: null,             // null | 'race' | 'horde' (online contra bots)
+  coopEndAt: 0, coopStartAt: 0, coopDown: false, coopRespawnT: 0, coopLastCount: -1,
 };
+if (!THEMES[state.theme]) state.theme = 'zombis';
+buildShowcase(state.theme);
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('./sw.js').catch(() => {});
@@ -185,6 +199,8 @@ const online = new OnlineClient({
   onKilled(msg) { handleOnlineKilled(msg); },
   onRespawned(msg) { handleOnlineRespawned(msg); },
   onGameOver(msg) { handleOnlineGameOver(msg); },
+  onCoopUpdate(msg) { handleCoopUpdate(msg); },
+  onCoopDown(msg) { handleCoopDown(msg); },
   onError(message) { setOnlineMsg(message, true); },
   onClose(reason) {
     if (state.mode === 'online' || !ui.lobby.hidden) {
@@ -255,6 +271,56 @@ for (const [id, w] of Object.entries(WEAPONS)) {
 }
 try { renderWeaponPreviews(previewCanvases); } catch (e) { console.warn('Sin miniaturas', e); }
 
+// ---- Tema de enemigos
+function selectTheme(key) {
+  if (!THEMES[key]) return;
+  state.theme = key;
+  localStorage.setItem('ga_theme', key);
+  ui.themeList.querySelectorAll('.chip').forEach(b => b.classList.toggle('selected', b.dataset.theme === key));
+  ui.themeDesc.textContent = THEMES[key].desc;
+  buildShowcase(key);
+}
+for (const [key, th] of Object.entries(THEMES)) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'chip';
+  b.dataset.theme = key;
+  b.textContent = th.name;
+  b.addEventListener('click', () => selectTheme(key));
+  ui.themeList.append(b);
+}
+selectTheme(state.theme);
+
+// ---- Opciones de los modos contra bots (crear sala y lobby)
+const DURATION_OPTS = [[60, '1 minuto'], [120, '2 minutos'], [180, '3 minutos']];
+const HORDE_OPTS = [[30, '30 enemigos'], [50, '50 enemigos'], [100, '100 enemigos'], [150, '150 enemigos']];
+function fillExtra(select, mode, value) {
+  const opts = mode === 'race' ? DURATION_OPTS : HORDE_OPTS;
+  select.innerHTML = opts.map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
+  if (value) select.value = String(value);
+}
+function refreshCreateRow() {
+  const m = ui.createMode.value;
+  const bots = m === 'race' || m === 'horde';
+  ui.createBotsRow.hidden = !bots;
+  if (bots) {
+    fillExtra(ui.createExtra, m, m === 'race' ? 60 : 50);
+    ui.createBotsHint.textContent = m === 'race'
+      ? `Cada uno contra sus ${THEMES[state.theme].name.toLowerCase()}: gana quien sume más puntos.`
+      : `Entre todos eliminan la horda de ${THEMES[state.theme].name.toLowerCase()}. Si caen todos, pierden.`;
+  }
+}
+ui.createMode.addEventListener('change', refreshCreateRow);
+ui.themeList.addEventListener('click', refreshCreateRow);
+refreshCreateRow();
+
+ui.lobbyTheme.innerHTML = Object.entries(THEMES).map(([k, t]) => `<option value="${k}">${t.name}</option>`).join('');
+ui.lobbyTheme.addEventListener('change', () => online.setRoomSettings({ theme: ui.lobbyTheme.value }));
+ui.lobbyExtra.addEventListener('change', () => {
+  const m = online.room?.mode;
+  online.setRoomSettings(m === 'race' ? { duration: Number(ui.lobbyExtra.value) } : { hordeSize: Number(ui.lobbyExtra.value) });
+});
+
 async function detectAR() {
   const radio = ui.arLabel.querySelector('input');
   let ok = false;
@@ -289,7 +355,7 @@ ui.start.addEventListener('click', async () => {
 });
 
 // ---------------------------------------------------------------- Salas Online
-const MODE_LABELS = { '1v1': '1 vs 1', teams: 'Equipos', ffa: 'Todos contra todos' };
+const MODE_LABELS = { '1v1': '1 vs 1', teams: 'Equipos', ffa: 'Todos contra todos', race: 'Carrera contra bots', horde: 'Horda cooperativa' };
 const COLOR_LABELS = { red: 'Roja', blue: 'Azul', green: 'Verde', yellow: 'Amarilla', dark: 'Negra', light: 'Blanca' };
 
 async function connectAndRun(fn) {
@@ -305,14 +371,19 @@ async function connectAndRun(fn) {
 }
 
 ui.createRoomBtn.addEventListener('click', () => {
+  requestOrientationPermission(); // iOS: el permiso del giroscopio necesita un toque
   state.roomPass = ui.createPass.value.trim();
   connectAndRun(() => {
+    const mode = ui.createMode.value;
     online.createRoom({
       name: ui.onlineName.value,
-      mode: ui.createMode.value,
+      mode,
       password: state.roomPass,
       weaponId: state.weaponId,
       shirtColor: ui.onlineColor.value,
+      theme: state.theme,
+      duration: mode === 'race' ? Number(ui.createExtra.value) : undefined,
+      hordeSize: mode === 'horde' ? Number(ui.createExtra.value) : undefined,
     });
   });
 });
@@ -320,6 +391,7 @@ ui.createRoomBtn.addEventListener('click', () => {
 ui.joinRoomBtn.addEventListener('click', () => {
   const code = ui.joinCode.value.trim().toUpperCase();
   if (!code) { setOnlineMsg('Ingresá el código de sala', true); return; }
+  requestOrientationPermission();
   state.roomPass = ui.joinPass.value.trim();
   connectAndRun(() => {
     online.joinRoom({
@@ -366,9 +438,17 @@ ui.backLobbyBtn.addEventListener('click', () => online.backToLobby());
 
 function renderLobby(room, myId) {
   if (!room) return;
+  if (state.coop && room.status === 'playing') {
+    renderCoopBoard(room);
+    return;
+  }
   if (state.mode === 'online' && room.status === 'playing') {
     updateOnlineStats(room, myId);
     return;
+  }
+  if (state.coop && room.status !== 'playing') {
+    // Volvió al lobby desde una partida contra bots
+    leaveCoopPlay();
   }
   if (state.mode === 'online' && room.status === 'lobby') {
     // Volvió al lobby desde fin de partida
@@ -387,8 +467,19 @@ function renderLobby(room, myId) {
   ui.menu.hidden = true;
   ui.lobby.hidden = false;
   ui.lobbyCode.textContent = room.id;
-  ui.lobbyMode.textContent = `${MODE_LABELS[room.mode] || room.mode} · Meta ${room.scoreLimit} bajas${room.hasPassword ? ' · Con clave' : ''}`;
+  const bots = room.kind === 'bots';
+  const themeName = THEMES[room.theme]?.name || room.theme;
+  const goal = room.mode === 'race' ? `${Math.round(room.duration / 60)} min · ${themeName}`
+    : room.mode === 'horde' ? `${room.hordeSize} enemigos · ${themeName}`
+      : `Meta ${room.scoreLimit} bajas`;
+  ui.lobbyMode.textContent = `${MODE_LABELS[room.mode] || room.mode} · ${goal}${room.hasPassword ? ' · Con clave' : ''}`;
   ui.lobbyTeamRow.hidden = room.mode !== 'teams';
+  const isHostNow = room.hostId === myId;
+  ui.lobbySettings.hidden = !(bots && isHostNow);
+  if (bots && isHostNow) {
+    ui.lobbyTheme.value = room.theme;
+    fillExtra(ui.lobbyExtra, room.mode, room.mode === 'race' ? room.duration : room.hordeSize);
+  }
 
   const me = room.players.find(p => p.id === myId);
   if (me && room.mode === 'teams') {
@@ -409,10 +500,11 @@ function renderLobby(room, myId) {
 
   const isHost = room.hostId === myId;
   ui.lobbyStart.hidden = !isHost;
-  ui.lobbyStart.disabled = room.players.length < 2;
+  ui.lobbyStart.disabled = room.players.length < (bots ? 1 : 2);
 }
 
 async function startOnlinePlay(room) {
+  if (room.kind === 'bots') { startCoopPlay(room); return; }
   await requestOrientationPermission();
   const noCam = new URLSearchParams(location.search).has('nocam');
   let camOk = false;
@@ -538,7 +630,9 @@ function handleOnlineRespawned(msg) {
 }
 
 function handleOnlineGameOver(msg) {
+  if (state.coop) { handleCoopGameOver(msg); return; }
   if (state.mode !== 'online') return;
+  ui.goRank.hidden = true;
   state.phase = 'over';
   state.triggerHeld = false;
   const me = msg.room?.players?.find(p => p.id === online.playerId);
@@ -557,6 +651,13 @@ function handleOnlineGameOver(msg) {
 
 // ---------------------------------------------------------------- Modo cámara + giroscopio
 async function startCameraMode() {
+  const camOk = await setupCameraView();
+  newGame();
+  if (!camOk) showBanner('Modo de prueba sin cámara', 'Arrastrá para mirar · clic/espacio dispara · G granada · R recarga', 3500);
+}
+
+/** Cámara trasera de fondo + giroscopio. Devuelve true si hay video. */
+async function setupCameraView() {
   await requestOrientationPermission();
   const noCam = new URLSearchParams(location.search).has('nocam');
   let camOk = false;
@@ -589,8 +690,7 @@ async function startCameraMode() {
   document.body.classList.remove('xr');
   ui.menu.hidden = true;
   ui.hud.hidden = false;
-  newGame();
-  if (!camOk) showBanner('Modo de prueba sin cámara', 'Arrastrá para mirar · clic/espacio dispara · G granada · R recarga', 3500);
+  return camOk;
 }
 
 // ---------------------------------------------------------------- Modo WebXR AR (Android)
@@ -662,7 +762,7 @@ function handleHitTest(frame) {
 
 // ---------------------------------------------------------------- Partida
 function equipWeapon(id) {
-  if (weapon) weaponRig.remove(weapon.group);
+  if (weapon) { weaponRig.remove(weapon.group); fx.disposeMuzzleFlash(weapon.flash); }
   const stats = WEAPONS[id];
   const { group, muzzle, slide, pump, ejectPort } = buildWeaponModel(id, true);
   weaponRig.add(group);
@@ -698,20 +798,21 @@ function clearEntities() {
   state.aimingGrenade = false;
   trajPoints.visible = false;
   trajRing.visible = false;
+  fx.clear();
   ui.gazeRing.classList.remove('show');
   ui.grenadeBtn.classList.remove('aiming');
   ui.killfeed.innerHTML = '';
   document.body.classList.remove('low-hp');
 }
-
 function newGame() {
   clearEntities();
   Object.assign(state, {
     running: true, hp: 100, score: 0, wave: 0, kills: 0, headshots: 0, shots: 0, hits: 0,
     cooldown: 0, reloading: 0, triggerHeld: false,
     grenades: 1, streak: 0, streakTimer: 0, bestStreak: 0, mult: 1,
-    firstGrenadeShown: false, bossSpawnedThisWave: false,
-    spawnQueue: 0, spawnTimer: 0, waveDelay: 1.2,
+    firstGrenadeShown: false, bossSpawnedThisWave: false, reviveHintShown: false,
+    spawnQueue: 0, spawnTimer: 0, waveDelay: state.coop ? 0 : 1.2,
+    coopDown: false,
   });
   equipWeapon(state.weaponId);
   ui.gameover.hidden = true;
@@ -726,20 +827,22 @@ function newGame() {
   }
   updateHUD();
 }
-
 function nextWave() {
   state.wave++;
   state.bossSpawnedThisWave = false;
-  state.spawnQueue = Math.min(2 + state.wave, 12);
+  const swarm = THEMES[state.theme]?.swarm ?? 1;
+  state.spawnQueue = Math.round(Math.min(2 + state.wave, 12) * swarm);
   state.spawnTimer = 0.3;
-  showBanner(`OLEADA ${state.wave}`, state.wave === 1 ? 'Apuntá con la mira y disparale a los bots. La cabeza hace más daño.' : '', 2200);
+  const tip = state.wave === 1
+    ? (state.theme === 'zombis' ? 'Si no les das en la cabeza, se levantan.' : 'Apuntá con la mira. La cabeza hace más daño.')
+    : '';
+  showBanner(`OLEADA ${state.wave}`, tip, 2200);
   sfx.wave();
   if (state.wave >= 2) {
     spawnPickup('grenade');
   }
   updateHUD();
 }
-
 const tmpV = new THREE.Vector3();
 const tmpV2 = new THREE.Vector3();
 const camPos = new THREE.Vector3();
@@ -764,50 +867,51 @@ function findSpawnPos(minD, maxD, spread = 1.2) {
   return new THREE.Vector3(camPos.x - Math.sin(yaw) * d, currentFloorY(), camPos.z - Math.cos(yaw) * d);
 }
 
-function spawnEnemy(typeOverride = null, bossOverride = false) {
-  const n = state.wave;
+function spawnEnemy(typeOverride = null, bossOverride = false, nearPos = null) {
+  const n = Math.max(1, state.wave);
   const aliveList = state.enemies.filter(e => e.alive);
   const firstOfWave = aliveList.length === 0;
+  const ar = state.mode === 'ar';
 
-  let type = typeOverride || 'soldado';
-  let boss = bossOverride;
-  if (!typeOverride && !bossOverride) {
-    if (n > 0 && n % 5 === 0 && !state.bossSpawnedThisWave) {
-      type = 'jefe';
-      boss = true;
+  let type = typeOverride;
+  if (!type && bossOverride) type = pickBossType(state.theme);
+  if (!type) {
+    if (!state.coop && n % 5 === 0 && !state.bossSpawnedThisWave) {
+      type = pickBossType(state.theme);
       state.bossSpawnedThisWave = true;
-    } else if (n >= 4 && Math.random() < 0.15 && !aliveList.some(e => e.typeKey === 'pesado')) {
-      type = 'pesado';
-    } else if (n >= 3 && Math.random() < 0.3) {
-      type = 'explorador';
+    } else {
+      type = pickEnemyType(state.theme, n, aliveList.map(e => e.typeKey));
     }
   }
+  const cfg = ENEMY_TYPES[type] || ENEMY_TYPES.zombi;
 
-  const pos = findSpawnPos(
-    state.mode === 'ar' ? 2.5 : 6,
-    state.mode === 'ar' ? 5.5 : 10,
-    firstOfWave ? 0.35 : 1.2
-  );
+  let pos;
+  if (nearPos) {
+    const a = Math.random() * Math.PI * 2;
+    const r = 0.8 + Math.random() * 0.8;
+    pos = new THREE.Vector3(nearPos.x + Math.cos(a) * r, currentFloorY(), nearPos.z + Math.sin(a) * r);
+  } else {
+    pos = findSpawnPos(ar ? 2.5 : 6, ar ? 5.5 : 10, firstOfWave ? 0.35 : 1.2);
+  }
 
   const enemy = new Enemy(scene, pos, {
     type,
-    boss,
-    stopDist: state.mode === 'ar' ? 1.8 + Math.random() * 1.2 : 3.5 + Math.random() * 2,
-    speed: (state.mode === 'ar' ? 0.45 : 0.8) + n * 0.04,
+    stopDist: ar ? 1.8 + Math.random() * 1.2 : 3.5 + Math.random() * 2,
+    meleeDist: ar ? 0.9 : 1.5,
+    speed: (ar ? 0.45 : 0.8) + n * 0.04,
     damage: 8 + Math.min(n, 10),
     aimTime: Math.max(0.75, 1.5 - n * 0.07),
   });
   state.enemies.push(enemy);
-  fx.spawnBeam(pos, ENEMY_TYPES[type].emissive);
-  sfx.spawn();
+  fx.spawnEffect(cfg.spawn, pos, cfg.model === 'vampire' || cfg.model === 'bat' ? 0x4a0a14 : cfg.emissive, cfg.scale);
+  (sfx[`spawn_${cfg.model}`] || sfx.spawn)();
 
-  if (boss) {
-    showBanner('¡JEFE!', 'Blindaje pesado y ráfagas de 5 tiros', 2600, true);
+  if (cfg.boss) {
+    showBanner(`¡${cfg.name}!`, cfg.bossText || '', 2600, true);
     sfx.boss();
   }
   return enemy;
 }
-
 function spawnPickup(kind = 'grenade', pos = null) {
   const aliveCount = state.pickups.filter(p => p.alive).length;
   if (aliveCount >= 4) return null;
@@ -846,28 +950,54 @@ function collectPickup(pickup) {
 }
 
 function updateWaves(dt) {
+  if (state.coop === 'horde') { updateHordeSpawns(dt); return; }
+  if (state.coop === 'race') {
+    const now = performance.now();
+    if (now < state.coopStartAt || now >= state.coopEndAt) return;
+  }
   const alive = state.enemies.filter(e => e.alive).length;
+  const swarm = THEMES[state.theme]?.swarm ?? 1;
   if (state.spawnQueue > 0) {
     state.spawnTimer -= dt;
-    const maxAlive = Math.min(2 + Math.floor(state.wave / 2), 5);
+    const maxAlive = Math.round(Math.min(2 + Math.floor(state.wave / 2), 5) * swarm);
     if (state.spawnTimer <= 0 && alive < maxAlive) {
       spawnEnemy();
       state.spawnQueue--;
-      state.spawnTimer = 1.2 + Math.random() * 1.2;
+      state.spawnTimer = (1.2 + Math.random() * 1.2) / swarm;
     }
   } else if (alive === 0) {
     state.waveDelay -= dt;
     if (state.waveDelay <= 0) {
-      if (state.wave > 0) {
+      if (state.wave > 0 && !state.coop) {
         state.score += 250;
         flashText(window.innerWidth / 2, window.innerHeight * 0.36, '+250 oleada', 'head');
       }
       nextWave();
-      state.waveDelay = 2.5;
+      state.waveDelay = state.coop ? 1.2 : 2.5;
     }
   }
 }
 
+/** Horda cooperativa: cada celular genera enemigos mientras queden en el contador compartido. */
+function updateHordeSpawns(dt) {
+  if (performance.now() < state.coopStartAt) return;
+  const room = online.room;
+  if (!room || room.status !== 'playing') return;
+  const remaining = room.remaining ?? 0;
+  const size = room.hordeSize || 50;
+  const progress = 1 - remaining / size;
+  const newWave = 1 + Math.floor(progress * 8);
+  if (newWave !== state.wave) state.wave = newWave;
+  const alive = state.enemies.filter(e => e.alive).length;
+  const swarm = THEMES[state.theme]?.swarm ?? 1;
+  const maxAlive = Math.round(Math.min(3 + Math.floor(progress * 4), 7) * swarm);
+  if (remaining - alive <= 0 || alive >= maxAlive) return;
+  state.spawnTimer -= dt;
+  if (state.spawnTimer <= 0) {
+    spawnEnemy();
+    state.spawnTimer = (0.7 + Math.random() * 0.9) / swarm;
+  }
+}
 // ---------------------------------------------------------------- Combate y granadas
 function addKillFeed(text, head = false) {
   const d = document.createElement('div');
@@ -882,28 +1012,42 @@ function registerHit(enemy, dmg, head = false, point = null, impulseDir = null, 
   if (!enemy.alive) return false;
   state.hits++;
   const killed = enemy.hit(dmg, impulseDir, head);
-  state.score += head ? 25 : 10;
+  if (!state.coop) state.score += head ? 25 : 10; // en online solo suman las bajas (igual que el servidor)
 
   if (point) {
     const sp = toScreen(point);
     const label = boom ? `¡BOOM! ${dmg}` : (head ? '¡CABEZA! ' : '') + dmg;
     flashText(sp.x, sp.y, label, head || boom ? 'head' : '');
+    const gore = enemy.cfg.death === 'gore' || enemy.cfg.death === 'ash';
+    if (gore && !boom) fx.blood(point, enemy.cfg.blood ?? 0x5a0606, head ? 12 : 6, 0.045);
+  }
+
+  if (enemy.justDowned) {
+    enemy.justDowned = false;
+    addKillFeed(`${enemy.cfg.name} derribado · ¡se levanta!`);
+    if (!state.reviveHintShown) {
+      state.reviveHintShown = true;
+      showBanner('¡Se va a levantar!', 'Rematalo en el piso o apuntá a la cabeza', 2200);
+    }
   }
 
   if (killed) {
     state.kills++;
+    if (head) state.headshots++;
     state.streak = state.streakTimer > 0 ? state.streak + 1 : 1;
     state.streakTimer = 3.0;
     state.bestStreak = Math.max(state.bestStreak, state.streak);
     state.mult = state.streak >= 4 ? 2.5 : state.streak === 3 ? 2 : state.streak === 2 ? 1.5 : 1;
 
-    const base = boom ? 150 : 100 + (head ? 50 : 0);
-    state.score += Math.round(base * state.mult);
+    const base = (enemy.cfg.points ?? 100) + (boom ? 50 : head ? 50 : 0);
+    const pts = Math.round(base * state.mult);
+    state.score += pts;
+    if (state.coop) online.sendBotKill(pts, head, enemy.cfg.name);
 
     if (state.streak >= 2) {
       const titles = { 2: 'DOBLE ×1.5', 3: 'TRIPLE ×2' };
       ui.streak.textContent = titles[state.streak] || '¡IMPARABLE! ×2.5';
-      restartAnim(ui.streak, 'show');
+      playAnim(ui.streak, ANIM.streak);
       sfx.streak();
     }
 
@@ -917,17 +1061,16 @@ function registerHit(enemy, dmg, head = false, point = null, impulseDir = null, 
     // Drops en el piso
     const dropPos = enemy.root.position.clone();
     dropPos.y = currentFloorY();
-    const granChance = enemy.isBoss ? 1.0 : enemy.typeKey === 'pesado' ? 0.6 : 0.18;
+    const granChance = enemy.isBoss ? 1.0 : enemy.cfg.heavy ? 0.6 : 0.16;
     if (Math.random() < granChance) spawnPickup('grenade', dropPos);
-    else if (Math.random() < 0.12) spawnPickup('medkit', dropPos);
+    else if (Math.random() < (state.coop ? 0.16 : 0.12)) spawnPickup('medkit', dropPos);
   }
   return killed;
 }
-
-function explodeAt(pos, radius = null) {
+function explodeAt(pos, radius = null, palette = 'fire') {
   const rad = radius ?? (state.mode === 'ar' ? 2.2 : 3.5);
   const floorY = currentFloorY();
-  fx.explosion(pos, rad, floorY);
+  fx.explosion(pos, rad, floorY, palette);
 
   camera.getWorldPosition(camPos);
   const dCam = camPos.distanceTo(pos);
@@ -937,12 +1080,12 @@ function explodeAt(pos, radius = null) {
 
   for (const enemy of state.enemies) {
     if (!enemy.alive) continue;
-    const center = enemy.root.position.clone().setY(enemy.root.position.y + 0.9 * enemy.scale);
+    const center = enemy.centerWorld(new THREE.Vector3());
     const d = center.distanceTo(pos);
     if (d < rad) {
       const dmg = Math.round(60 + 160 * (1 - d / rad));
       const dir = center.sub(pos).normalize();
-      registerHit(enemy, dmg, false, enemy.root.position.clone().setY(enemy.root.position.y + 1.2), dir, true);
+      registerHit(enemy, dmg, false, enemy.root.position.clone().setY(enemy.root.position.y + enemy.headHeight * 0.6), dir, true);
     }
   }
 
@@ -953,24 +1096,18 @@ function explodeAt(pos, radius = null) {
       const chainPos = p.root.position.clone();
       setTimeout(() => {
         p.dispose();
-        explodeAt(chainPos, rad);
+        if (state.running) explodeAt(chainPos, rad);
       }, 150);
     }
   }
 
   // Daño al jugador si está muy cerca
-  if (state.phase === 'play' && dCam < rad * 0.9) {
+  if (state.phase === 'play' && !state.coopDown && dCam < rad * 0.9) {
     const selfDmg = Math.round(35 * (1 - dCam / (rad * 0.9)));
-    if (selfDmg > 0) {
-      state.hp = Math.max(0, state.hp - selfDmg);
-      sfx.hurt();
-      restartAnim(ui.vignette, 'hit', 60);
-      if (state.hp <= 0) gameOver();
-    }
+    if (selfDmg > 0) damagePlayer(selfDmg, null);
   }
   updateHUD();
 }
-
 function grenadeThrowParams() {
   camera.updateMatrixWorld(true);
   camera.getWorldPosition(camPos);
@@ -1052,6 +1189,7 @@ function throwGrenade() {
 function tryFire() {
   if (state.phase !== 'play' || !weapon) return;
   if (state.mode === 'online' && !state.onlineAlive) return;
+  if (state.coopDown) return;
   if (state.reloading > 0 || state.cooldown > 0) return;
   const w = weapon.stats;
   if (state.ammo <= 0) { sfx.empty(); startReload(); return; }
@@ -1182,6 +1320,18 @@ function showDamageDirection(worldPos) {
   restartAnim(ui.dmgDir, 'show');
 }
 
+/** Daño al jugador (disparos, golpes, explosiones). */
+function damagePlayer(dmg, fromPos) {
+  if (state.phase !== 'play' || state.coopDown) return;
+  state.hp = Math.max(0, state.hp - dmg);
+  sfx.hurt();
+  vibrate(120);
+  restartAnim(ui.vignette, 'hit', 60);
+  if (fromPos) showDamageDirection(fromPos);
+  if (state.hp <= 0) gameOver();
+  updateHUD();
+}
+
 const enemyCtx = {
   playerPos: new THREE.Vector3(),
   dodgeable: false,
@@ -1189,8 +1339,9 @@ const enemyCtx = {
   fx,
   floorY: 0,
   onAimStart() { sfx.laserCharge(); },
+  onWindup(enemy) { (sfx[`windup_${enemy.cfg.model}`] || sfx.growl)(); },
   onFire(enemy, didHit, factor = 1) {
-    if (state.phase !== 'play') return;
+    if (state.phase !== 'play' || state.coopDown) return;
     sfx.enemyShot();
     const from = enemy.gunTip.getWorldPosition(new THREE.Vector3());
     const to = enemyCtx.playerPos.clone();
@@ -1199,35 +1350,63 @@ const enemyCtx = {
       const side = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
       to.addScaledVector(side, Math.random() < 0.5 ? -0.6 : 0.6);
     }
-    fx.tracer(from, to, 0xff5050, 0.012);
+    fx.tracer(from, to, enemy.cfg.shotColor ?? 0xff5050, enemy.cfg.shotWidth ?? 0.012);
+    if (didHit) damagePlayer(Math.max(1, Math.round(enemy.damage * factor)), enemy.root.position);
+    else sfx.whizz();
+  },
+  onMelee(enemy, didHit) {
+    if (state.phase !== 'play' || state.coopDown) return;
     if (didHit) {
-      const dmg = Math.max(1, Math.round(enemy.damage * factor));
-      state.hp = Math.max(0, state.hp - dmg);
-      sfx.hurt();
-      vibrate(120);
-      restartAnim(ui.vignette, 'hit', 60);
-      showDamageDirection(enemy.root.position);
-      if (state.hp <= 0) gameOver();
+      sfx.claw();
+      fx.shake = Math.max(fx.shake, enemy.isBoss ? 0.6 : 0.3);
+      if (enemy.cfg.drain) {
+        enemy.hp = Math.min(enemy.maxHp, enemy.hp + 15);
+        enemy._updateHpBar();
+        flashText(window.innerWidth / 2, window.innerHeight * 0.62, '¡TE ROBÓ VIDA!', 'head');
+      }
+      damagePlayer(enemy.damage, enemy.root.position);
     } else {
       sfx.whizz();
     }
-    updateHUD();
   },
+  onTeleport(enemy, pos) {
+    fx.mist(pos, enemy.cfg.model === 'robot' ? enemy.cfg.emissive : 0x3a0610, enemy.headHeight, 16);
+    sfx.teleport();
+  },
+  onTeleportIn(enemy, pos) {
+    fx.mist(pos, enemy.cfg.model === 'robot' ? enemy.cfg.emissive : 0x3a0610, enemy.headHeight, 16);
+  },
+  teleportPos() {
+    const ar = state.mode === 'ar';
+    return findSpawnPos(ar ? 1.8 : 3.5, ar ? 3.8 : 7.5, 1.0);
+  },
+  spawnMinion(type, pos, count) {
+    const alive = state.enemies.filter(e => e.alive).length;
+    if (alive >= 9) return;
+    for (let i = 0; i < count; i++) spawnEnemy(type, false, pos);
+  },
+  onDeathExplode(enemy) {
+    explodeAt(enemy.centerWorld(new THREE.Vector3()), state.mode === 'ar' ? 1.6 : 2.6, 'acid');
+  },
+  onRise(enemy) { sfx.growl(); fx.dirt(enemy.root.position, 0.6); },
+  onLand(enemy) { fx.groundImpact(enemy.root.position); sfx.land(); },
+  onLeap() { sfx.screech(); },
 };
-
 function gameOver() {
+  if (state.coop) { coopGoDown(); return; }
   state.phase = 'over';
   state.triggerHeld = false;
   state.aimingGrenade = false;
   trajPoints.visible = false;
   trajRing.visible = false;
-  for (const e of state.enemies) { e.laser.visible = false; e.laserGlow.visible = false; }
+  for (const e of state.enemies) e.hideTelegraph();
   const acc = state.shots ? Math.round((state.hits / state.shots) * 100) : 0;
   ui.goTitle.innerHTML = 'GAME <span>OVER</span>';
   ui.goSub.innerHTML = `Llegaste a la oleada <b id="go-wave">${state.wave}</b>`;
   ui.goScore.textContent = state.score;
-  ui.goDetail.textContent = `${state.kills} bots eliminados · ${state.headshots} a la cabeza · ${acc}% de precisión`;
+  ui.goDetail.textContent = `${state.kills} eliminados · ${state.headshots} a la cabeza · ${acc}% de precisión`;
   ui.goStreak.textContent = state.bestStreak >= 2 ? `Mejor racha: ${state.bestStreak} seguidos` : '';
+  ui.goRank.hidden = true;
   ui.retry.hidden = false;
   ui.backLobbyBtn.hidden = true;
   ui.gameover.hidden = false;
@@ -1235,6 +1414,185 @@ function gameOver() {
   vibrate([200, 100, 200]);
 }
 
+// ---------------------------------------------------------------- Online contra bots (carrera / horda)
+async function startCoopPlay(room) {
+  state.coop = room.mode;
+  state.theme = THEMES[room.theme] ? room.theme : 'zombis';
+  state.mode = 'camera'; // el inicio llega por la red (sin toque), y WebXR necesita un toque del usuario
+  ui.lobby.hidden = true;
+  await setupCameraView();
+  newGame();
+  const now = performance.now();
+  state.coopStartAt = now + 3000;
+  state.coopEndAt = room.mode === 'race' ? now + (room.remainingMs ?? room.duration * 1000 + 3000) : 0;
+  state.coopLastCount = -1;
+  state.coopRaceOver = false;
+  ui.statALabel.textContent = room.mode === 'race' ? 'TIEMPO' : 'RESTAN';
+  ui.statBLabel.textContent = room.mode === 'race' ? 'PUNTOS' : 'BAJAS';
+  ui.retry.hidden = true;
+  ui.coopBoard.hidden = false;
+  renderCoopBoard(room);
+  updateHUD();
+}
+
+function leaveCoopPlay() {
+  state.coop = null;
+  state.coopDown = false;
+  state.running = false;
+  state.phase = 'idle';
+  state.mode = 'camera';
+  clearEntities();
+  if (cameraStream) { cameraStream.getTracks().forEach(t => t.stop()); cameraStream = null; }
+  ui.video.classList.remove('on');
+  ui.hud.hidden = true;
+  ui.gameover.hidden = true;
+  ui.coopBoard.hidden = true;
+  ui.statALabel.textContent = 'OLEADA';
+  ui.statBLabel.textContent = 'PUNTOS';
+  arena.visible = true;
+  scene.fog = arena.userData.fog;
+  shadowCatcher.visible = false;
+  showcaseGroup.visible = true;
+  selectTheme(state.theme);
+  look.stop();
+  showBanner('', '', 0);
+  resetProjection();
+}
+
+function fmtTime(sec) {
+  sec = Math.max(0, Math.ceil(sec));
+  return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+}
+
+const esc = (t) => String(t).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function renderCoopBoard(room) {
+  if (!room || !state.coop) return;
+  const me = online.playerId;
+  const players = [...room.players].sort((a, b) => (b.score - a.score) || (b.kills - a.kills));
+  let head;
+  if (room.mode === 'horde') {
+    const pct = Math.round(100 * (1 - (room.remaining ?? 0) / (room.hordeSize || 1)));
+    head = `<div>HORDA · ${THEMES[room.theme]?.name || ''}</div><div class="big">${room.remaining ?? 0}</div>
+      <div class="bar"><i style="width:${pct}%"></i></div>`;
+    ui.wave.textContent = room.remaining ?? 0;
+  } else {
+    head = `<div>CARRERA · ${THEMES[room.theme]?.name || ''}</div><div class="big" id="coop-timer">${fmtTime((state.coopEndAt - performance.now()) / 1000)}</div>`;
+  }
+  const rows = players.slice(0, 6).map(p =>
+    `<li class="${p.id === me ? 'me' : ''}${p.down ? ' down' : ''}"><span>${esc(p.name)}</span><b>${room.mode === 'race' ? p.score : p.kills}</b></li>`
+  ).join('');
+  ui.coopBoard.innerHTML = `${head}<ol>${rows}</ol>`;
+}
+
+function handleCoopUpdate(msg) {
+  if (!state.coop) return;
+  renderCoopBoard(msg.room);
+  if (msg.by !== online.playerId && msg.enemy) {
+    addKillFeed(`${msg.byName} → ${msg.enemy}${msg.head ? ' (CABEZA)' : ''}`, msg.head);
+  }
+  if (msg.boss && state.phase === 'play') {
+    spawnEnemy(null, true);
+  }
+}
+
+function handleCoopDown(msg) {
+  if (!state.coop) return;
+  renderCoopBoard(msg.room);
+  if (msg.playerId !== online.playerId) addKillFeed(`${msg.name} cayó`, true);
+}
+
+function coopGoDown() {
+  if (state.coopDown) return;
+  state.coopDown = true;
+  state.coopRespawnT = state.coop === 'race' ? 3 : 8;
+  if (state.coop === 'race') state.score = Math.max(0, state.score - 100);
+  state.triggerHeld = false;
+  state.aimingGrenade = false;
+  trajPoints.visible = false;
+  trajRing.visible = false;
+  online.sendDown();
+  for (const e of state.enemies) {
+    if (!e.alive) continue;
+    e.hideTelegraph();
+    if (!e.downed && e.state !== 'spawn' && e.state !== 'dead') e.setState('cooldown', state.coopRespawnT + 1.5);
+  }
+  showBanner('CAÍSTE', state.coop === 'race' ? 'Volvés en 3 s (−100 puntos)' : 'Volvés en 8 s si tu equipo aguanta', 0);
+  vibrate([200, 100, 200]);
+}
+
+function coopTick(dt) {
+  const now = performance.now();
+  // Cuenta regresiva inicial
+  if (now < state.coopStartAt) {
+    const c = Math.ceil((state.coopStartAt - now) / 1000);
+    if (c !== state.coopLastCount) {
+      state.coopLastCount = c;
+      showBanner(String(c), state.coop === 'race' ? '¡Quien mate más gana!' : '¡Entre todos contra la horda!', 0);
+      sfx.wave();
+    }
+  } else if (state.coopLastCount > 0) {
+    state.coopLastCount = 0;
+    showBanner('¡YA!', '', 900);
+  }
+
+  if (state.coop === 'race') {
+    const left = (state.coopEndAt - now) / 1000;
+    const txt = fmtTime(Math.min(left, (state.coopEndAt - state.coopStartAt) / 1000));
+    if (ui.wave.textContent !== txt) {
+      ui.wave.textContent = txt;
+      const t = document.getElementById('coop-timer');
+      if (t) { t.textContent = txt; t.classList.toggle('warn', left <= 10); }
+    }
+    if (left <= 0 && !state.coopRaceOver) {
+      state.coopRaceOver = true;
+      showBanner('¡TIEMPO!', 'Esperando resultados…', 0);
+      for (const e of state.enemies) e.hideTelegraph();
+    }
+  }
+
+  if (state.coopDown) {
+    state.coopRespawnT -= dt;
+    if (state.coopRespawnT <= 0) {
+      state.coopDown = false;
+      state.hp = 100;
+      online.sendUp();
+      showBanner('¡DE VUELTA!', '', 1200);
+      updateHUD();
+    }
+  }
+}
+
+function handleCoopGameOver(msg) {
+  state.phase = 'over';
+  state.triggerHeld = false;
+  state.coopDown = false;
+  for (const e of state.enemies) e.hideTelegraph();
+  const room = msg.room;
+  const me = room?.players?.find(p => p.id === online.playerId);
+  const isHost = room?.hostId === online.playerId;
+  if (room?.mode === 'race') {
+    ui.goTitle.innerHTML = 'FIN DE LA <span>CARRERA</span>';
+    ui.goSub.innerHTML = `Ganador: <b>${esc(msg.winner)}</b>`;
+  } else if (msg.result === 'victory') {
+    ui.goTitle.innerHTML = '¡HORDA <span>DERROTADA</span>!';
+    ui.goSub.innerHTML = `Eliminaron <b>${room?.totalKills ?? 0}</b> enemigos entre todos`;
+  } else {
+    ui.goTitle.innerHTML = 'LA HORDA <span>GANÓ</span>';
+    ui.goSub.innerHTML = `Eliminaron <b>${room?.totalKills ?? 0}</b> de ${room?.hordeSize ?? '?'}`;
+  }
+  ui.goScore.textContent = me?.score ?? state.score;
+  ui.goDetail.textContent = `${me?.kills ?? state.kills} bajas · ${state.headshots} a la cabeza · ${me?.deaths ?? 0} caídas`;
+  ui.goRank.innerHTML = (msg.ranking || []).map((r, i) =>
+    `<li class="${r.id === online.playerId ? 'me' : ''}"><span>${i + 1}. ${esc(r.name)}</span><span>${r.score} pts · ${r.kills}</span></li>`
+  ).join('');
+  ui.goRank.hidden = !(msg.ranking || []).length;
+  ui.goStreak.textContent = isHost ? '' : 'Esperando al anfitrión…';
+  ui.retry.hidden = true;
+  ui.backLobbyBtn.hidden = !isHost;
+  ui.gameover.hidden = false;
+  showBanner('', '', 0);
+}
 // ---------------------------------------------------------------- HUD
 function updateHUD() {
   ui.hpValue.textContent = state.hp;
@@ -1242,8 +1600,12 @@ function updateHUD() {
   ui.hpFill.classList.toggle('low', state.hp <= 30);
   document.body.classList.toggle('low-hp', state.running && state.phase === 'play' && state.hp > 0 && state.hp <= 30);
 
-  ui.wave.textContent = state.mode === 'online' ? ui.wave.textContent : Math.max(1, state.wave);
-  ui.score.textContent = state.mode === 'online' ? ui.score.textContent : state.score;
+  if (state.coop) {
+    ui.score.textContent = state.coop === 'race' ? state.score : state.kills;
+  } else if (state.mode !== 'online') {
+    ui.wave.textContent = Math.max(1, state.wave);
+    ui.score.textContent = state.score;
+  }
   ui.ammo.textContent = state.reloading > 0 ? '…' : state.ammo;
   ui.ammo.parentElement.parentElement.classList.toggle('empty', state.ammo === 0);
 
@@ -1255,7 +1617,6 @@ function updateHUD() {
   ui.grenadeCount.textContent = state.grenades;
   ui.grenadeBtn.classList.toggle('empty', state.grenades <= 0);
 }
-
 let bannerTimer = null;
 function showBanner(title, sub = '', ms = 2000, isBoss = false) {
   ui.banner.innerHTML = title ? `${title}${sub ? `<small>${sub}</small>` : ''}` : '';
@@ -1265,23 +1626,66 @@ function showBanner(title, sub = '', ms = 2000, isBoss = false) {
   if (title && ms > 0) bannerTimer = setTimeout(() => ui.banner.classList.remove('show'), ms);
 }
 
-function restartAnim(el, cls, removeAfter) {
+// Animaciones del HUD con Web Animations: no fuerzan recálculo de layout (antes se usaba
+// void el.offsetWidth en cada disparo, que en celulares provoca tirones).
+const ANIM = {
+  hit: [[{ opacity: 1, transform: 'scale(1.3)' }, { opacity: 0, transform: 'scale(1)' }], { duration: 250, easing: 'ease-out' }],
+  vignette: [[{ opacity: 1 }, { opacity: 0 }], { duration: 420, easing: 'ease-out' }],
+  dmgDir: [[{ opacity: 1 }, { opacity: 0 }], { duration: 800, easing: 'ease-out' }],
+  heal: [[{ opacity: 1 }, { opacity: 0 }], { duration: 550, easing: 'ease-out' }],
+  streak: [[
+    { opacity: 0, transform: 'translateX(-50%) scale(0.6)' },
+    { opacity: 1, transform: 'translateX(-50%) scale(1.15)', offset: 0.18 },
+    { opacity: 1, transform: 'translateX(-50%) scale(1)', offset: 0.75 },
+    { opacity: 0, transform: 'translateX(-50%) translateY(-10px) scale(0.95)' },
+  ], { duration: 1100, easing: 'ease-out' }],
+  float: [[
+    { transform: 'translate(-50%, -50%)', opacity: 1 },
+    { transform: 'translate(-50%, -150%)', opacity: 0 },
+  ], { duration: 800, easing: 'ease-out' }],
+};
+
+function playAnim(el, [keyframes, opts]) {
+  if (el.animate) return el.animate(keyframes, opts);
+  return null;
+}
+
+let kickTimer = 0;
+function restartAnim(el, cls) {
+  if (el === ui.crosshair) {
+    el.classList.add('kick');
+    clearTimeout(kickTimer);
+    kickTimer = setTimeout(() => el.classList.remove('kick'), 90);
+    return;
+  }
+  const key = el === ui.hitmarker ? 'hit' : el === ui.vignette ? 'vignette' : el === ui.dmgDir ? 'dmgDir'
+    : el === ui.healFlash ? 'heal' : el === ui.streak ? 'streak' : null;
+  if (key && el.animate) { playAnim(el, ANIM[key]); return; }
   el.classList.remove(cls);
   void el.offsetWidth;
   el.classList.add(cls);
-  if (removeAfter) setTimeout(() => el.classList.remove(cls), removeAfter);
 }
-
-function flashText(x, y, text, cls = '') {
+// Textos flotantes reciclados (sin crear nodos en cada impacto)
+const floaterPool = [];
+let floaterNext = 0;
+for (let i = 0; i < 14; i++) {
   const d = document.createElement('div');
+  d.className = 'floater';
+  ui.floaters.append(d);
+  floaterPool.push(d);
+}
+function flashText(x, y, text, cls = '') {
+  const d = floaterPool[floaterNext];
+  floaterNext = (floaterNext + 1) % floaterPool.length;
   d.className = 'floater ' + cls;
   d.textContent = text;
   d.style.left = x + 'px';
   d.style.top = y + 'px';
-  ui.floaters.append(d);
-  setTimeout(() => d.remove(), 800);
+  d.style.display = 'block';
+  const a = playAnim(d, ANIM.float);
+  if (a) a.onfinish = () => { d.style.display = 'none'; };
+  else setTimeout(() => { d.style.display = 'none'; }, 800);
 }
-
 function toScreen(p) {
   const v = p.clone().project(camera);
   return { x: (v.x + 1) / 2 * window.innerWidth, y: (1 - v.y) / 2 * window.innerHeight };
@@ -1301,7 +1705,7 @@ function updateIndicators() {
   indicatorPool.forEach((el, i) => {
     const e = alive[i];
     if (!e) { el.style.display = 'none'; return; }
-    tmpV.copy(e.root.position); tmpV.y += 1.2;
+    tmpV.copy(e.root.position); tmpV.y += e.headHeight * 0.6;
     tmpV2.copy(tmpV).project(camera);
     tmpV.applyMatrix4(invCam);
     const onScreen = tmpV.z < 0 && Math.abs(tmpV2.x) < 0.95 && Math.abs(tmpV2.y) < 0.95;
@@ -1314,7 +1718,7 @@ function updateIndicators() {
     el.style.left = (W / 2 + Math.sin(ang) * R) + 'px';
     el.style.top = (H / 2 - Math.cos(ang) * R) + 'px';
     el.style.transform = `rotate(${ang}rad)`;
-    el.classList.toggle('aiming', e.state === 'aim');
+    el.classList.toggle('aiming', e.telegraphing);
   });
 }
 
@@ -1373,6 +1777,10 @@ function exitToMenu() {
   state.triggerHeld = false;
   if (state.mode === 'online' || online.ws) online.disconnect();
   state.mode = 'camera';
+  state.coop = null;
+  state.coopDown = false;
+  ui.coopBoard.hidden = true;
+  ui.goRank.hidden = true;
   clearEntities();
   if (xrSession) { const s = xrSession; xrSession = null; s.end().catch(() => {}); }
   if (cameraStream) { cameraStream.getTracks().forEach(t => t.stop()); cameraStream = null; }
@@ -1388,6 +1796,7 @@ function exitToMenu() {
   scene.fog = arena.userData.fog;
   shadowCatcher.visible = false;
   showcaseGroup.visible = true;
+  selectTheme(state.theme);
   look.stop();
   showBanner('', '', 0);
   ui.gameover.hidden = true;
@@ -1410,7 +1819,7 @@ window.addEventListener('resize', () => {
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
   fx.setScale(window.innerHeight * renderer.getPixelRatio());
-  layoutWeapon();
+  if (weapon) layoutWeapon();
 });
 
 // ---------------------------------------------------------------- Bucle principal
@@ -1460,6 +1869,7 @@ function loop(time, frame) {
         }
       }
     } else if (state.phase === 'play') {
+      if (state.coop) coopTick(dt);
       if (state.cooldown > 0) state.cooldown -= dt;
       if (state.reloading > 0) {
         state.reloading -= dt;
@@ -1540,7 +1950,7 @@ function loop(time, frame) {
     }
 
     for (const e of state.enemies) {
-      if (state.phase === 'over' && e.alive) continue;
+      if ((state.phase === 'over' || state.coopRaceOver) && e.alive) continue;
       e.update(dt, enemyCtx);
     }
     state.enemies = state.enemies.filter(e => !e.removed);
@@ -1604,12 +2014,115 @@ function loop(time, frame) {
   prevCamPos.copy(camPos);
   fx.update(dt);
 
+  updateLightEstimate(dt);
+  updateAdaptiveResolution(dt);
   renderer.render(scene, camera);
 }
+
+// ---------------------------------------------------------------- Iluminación según la cámara real
+// Cada medio segundo se mide el color y brillo promedio del video y se ajustan las luces,
+// así los enemigos quedan iluminados parecido al lugar real (más oscuros de noche, cálidos con luz amarilla…).
+const lightProbe = { canvas: null, ctx: null, t: 0, target: null };
+const baseLights = { hemi: 0.6, sun: 2.5, env: 0.9 };
+function updateLightEstimate(dt) {
+  const videoOn = ui.video.classList.contains('on') && ui.video.readyState >= 2 && !renderer.xr.isPresenting;
+  let tHemi = baseLights.hemi, tSun = baseLights.sun, tEnv = baseLights.env;
+  let tColor = null;
+  if (videoOn) {
+    lightProbe.t -= dt;
+    if (lightProbe.t <= 0) {
+      lightProbe.t = 0.5;
+      try {
+        if (!lightProbe.canvas) {
+          lightProbe.canvas = document.createElement('canvas');
+          lightProbe.canvas.width = 16; lightProbe.canvas.height = 9;
+          lightProbe.ctx = lightProbe.canvas.getContext('2d', { willReadFrequently: true });
+        }
+        lightProbe.ctx.drawImage(ui.video, 0, 0, 16, 9);
+        const d = lightProbe.ctx.getImageData(0, 0, 16, 9).data;
+        let r = 0, g = 0, b = 0;
+        for (let i = 0; i < d.length; i += 4) { r += d[i]; g += d[i + 1]; b += d[i + 2]; }
+        const n = d.length / 4 * 255;
+        r /= n; g /= n; b /= n;
+        const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        lightProbe.target = { r, g, b, lum };
+      } catch { lightProbe.target = null; }
+    }
+    const L = lightProbe.target;
+    if (L) {
+      const k = THREE.MathUtils.clamp(L.lum / 0.45, 0.25, 1.4);
+      tHemi = 0.35 + 0.55 * k;
+      tSun = 0.9 + 1.8 * k;
+      tEnv = 0.45 + 0.6 * k;
+      const m = Math.max(L.r, L.g, L.b, 0.01);
+      tColor = new THREE.Color(0.55 + 0.45 * L.r / m, 0.55 + 0.45 * L.g / m, 0.55 + 0.45 * L.b / m);
+    }
+  }
+  const a = Math.min(1, dt * 2);
+  hemi.intensity += (tHemi - hemi.intensity) * a;
+  sun.intensity += (tSun - sun.intensity) * a;
+  scene.environmentIntensity += (tEnv - scene.environmentIntensity) * a;
+  if (tColor) { hemi.color.lerp(tColor, a); sun.color.lerp(tColor, a * 0.5); }
+  else { hemi.color.lerp(WHITE, a); sun.color.lerp(WHITE, a); }
+}
+const WHITE = new THREE.Color(1, 1, 1);
+
+// ---------------------------------------------------------------- Resolución adaptativa
+// Si el celular no llega a ~45 fps baja la resolución interna; si sobra, la sube.
+const MAX_PR = Math.min(window.devicePixelRatio, 2);
+const perf = { acc: 0, frames: 0, cooldown: 3, pr: renderer.getPixelRatio() };
+function updateAdaptiveResolution(dt) {
+  if (renderer.xr.isPresenting || state.phase !== 'play') return;
+  perf.acc += dt;
+  perf.frames++;
+  perf.cooldown -= dt;
+  if (perf.acc < 1.5) return;
+  const avg = perf.acc / perf.frames;
+  perf.acc = 0;
+  perf.frames = 0;
+  if (perf.cooldown > 0) return;
+  let pr = perf.pr;
+  if (avg > 1 / 42 && pr > 1) pr = Math.max(1, pr - 0.25);
+  else if (avg < 1 / 57 && pr < MAX_PR) pr = Math.min(MAX_PR, pr + 0.25);
+  if (pr !== perf.pr) {
+    perf.pr = pr;
+    perf.cooldown = 4;
+    renderer.setPixelRatio(pr);
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    fx.setScale(window.innerHeight * pr);
+  }
+}
+
+// ---------------------------------------------------------------- Precompilar shaders
+// Compila de antemano todos los materiales (enemigos de cada tipo, efectos, ítems, con y sin niebla)
+// para que la primera aparición de algo no trabe el juego.
+function prewarmShaders() {
+  const tmp = new THREE.Group();
+  scene.add(tmp);
+  const types = ['jefe', 'zombi', 'escupidor', 'vampiro', 'murcielago', 'arana', 'aranaLaser'];
+  const list = types.map((t, i) => new Enemy(tmp, new THREE.Vector3(i - 3, 0, -6), { type: t }));
+  for (const e of list) for (const h of e.halos) h.visible = true;
+  const pk = [new Pickup(tmp, new THREE.Vector3(0, 0, -4), 'grenade'), new Pickup(tmp, new THREE.Vector3(1, 0, -4), 'medkit')];
+  const prevShadow = shadowCatcher.visible;
+  shadowCatcher.visible = true;
+  fx.prewarm(() => {
+    renderer.compile(scene, camera);
+    const fog = scene.fog;
+    scene.fog = null;
+    renderer.compile(scene, camera);
+    scene.fog = fog;
+  });
+  shadowCatcher.visible = prevShadow;
+  for (const e of list) e.dispose();
+  for (const p of pk) p.dispose();
+  scene.remove(tmp);
+}
+try { prewarmShaders(); } catch (e) { console.warn('prewarm', e); }
+
 renderer.setAnimationLoop(loop);
 
 // Para pruebas automatizadas
 window.__game = {
-  state, camera, scene, tryFire, newGame, fx,
-  spawnPickup, throwGrenade, spawnEnemy, collectPickup,
+  state, camera, scene, tryFire, newGame, fx, renderer,
+  spawnPickup, throwGrenade, spawnEnemy, collectPickup, selectTheme,
 };

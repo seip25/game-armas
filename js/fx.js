@@ -15,7 +15,6 @@ function starTexture() {
   g.fillStyle = grd;
   g.fillRect(-64, -64, 128, 128);
 
-  // Rayos triangulares de estrella
   const rays = 7;
   g.fillStyle = 'rgba(255,240,190,0.8)';
   for (let i = 0; i < rays; i++) {
@@ -81,8 +80,17 @@ function beamTexture() {
 
 const tmpV = new THREE.Vector3();
 const tmpDir = new THREE.Vector3();
+const tmpP = { x: 0, y: 0, z: 0 };
+const tmpVel = { x: 0, y: 0, z: 0 };
 
-/** Efectos visuales: fogonazo, trazadoras, partículas, explosiones, casquillos y sacudida. */
+/**
+ * Efectos visuales: fogonazo, trazadoras, partículas, explosiones, casquillos y sacudida.
+ *
+ * Rendimiento: todos los objetos (trazadoras, destellos, anillos, luces) se crean una sola vez
+ * y se reciclan. Antes se creaba una PointLight por explosión/enemigo/granada: cambiar la
+ * cantidad de luces de la escena obliga a three.js a recompilar TODOS los shaders, y eso era
+ * el micro corte al matar o al explotar algo.
+ */
 export class FX {
   constructor(scene, pixelRatio = 1) {
     this.scene = scene;
@@ -92,18 +100,8 @@ export class FX {
     this.scorchTex = scorchTexture();
     this.beamTex = beamTexture();
 
-    this.sparks = new ParticleSystem(scene, {
-      max: 900,
-      blending: THREE.AdditiveBlending,
-      texture: this.glowTex,
-      pixelRatio,
-    });
-    this.smoke = new ParticleSystem(scene, {
-      max: 450,
-      blending: THREE.NormalBlending,
-      texture: this.smokeTex,
-      pixelRatio,
-    });
+    this.sparks = new ParticleSystem(scene, { max: 1200, blending: THREE.AdditiveBlending, texture: this.glowTex, pixelRatio });
+    this.smoke = new ParticleSystem(scene, { max: 600, blending: THREE.NormalBlending, texture: this.smokeTex, pixelRatio });
 
     this.tracerGeo = new THREE.BoxGeometry(1, 1, 1);
     this.tracerGeo.translate(0, 0, 0.5);
@@ -118,8 +116,94 @@ export class FX {
 
     this.items = [];
     this.shells = [];
-    this.lights = [];
     this.shake = 0;
+
+    // ---- Pools
+    this.pools = {};
+    this._makePool('tracer', 64, () => new THREE.Mesh(this.tracerGeo, new THREE.MeshBasicMaterial({
+      color: 0xffffff, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false,
+    })));
+    this._makePool('sprite', 96, () => new THREE.Sprite(new THREE.SpriteMaterial({
+      map: this.glowTex, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true,
+    })));
+    this._makePool('ring', 12, () => new THREE.Mesh(this.ringGeo, new THREE.MeshBasicMaterial({
+      color: 0xffffff, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false,
+      side: THREE.DoubleSide, toneMapped: false,
+    })));
+    this._makePool('scorch', 8, () => new THREE.Mesh(this.planeGeo, new THREE.MeshBasicMaterial({
+      map: this.scorchTex, transparent: true, opacity: 0.6, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2,
+    })));
+    this._makePool('beam', 8, () => new THREE.Mesh(this.beamGeo, new THREE.MeshBasicMaterial({
+      map: this.beamTex, color: 0xffffff, transparent: true, opacity: 0.8, blending: THREE.AdditiveBlending,
+      depthWrite: false, side: THREE.DoubleSide, toneMapped: false,
+    })));
+
+    // Casquillos: materiales compartidos (no cambian de opacidad)
+    this.brassMat = new THREE.MeshStandardMaterial({ color: 0xc9a14a, metalness: 1.0, roughness: 0.25 });
+    this.redShellMat = new THREE.MeshStandardMaterial({ color: 0xcc2222, metalness: 0.2, roughness: 0.45 });
+    this.shellPool = [];
+    for (let i = 0; i < 40; i++) {
+      const m = new THREE.Mesh(this.shellGeo, this.brassMat);
+      m.visible = false;
+      m.frustumCulled = false;
+      scene.add(m);
+      this.shellPool.push(m);
+    }
+    this.shellNext = 0;
+
+    // Luces fijas recicladas (la cantidad de luces NUNCA cambia)
+    this.lightPool = [];
+    for (let i = 0; i < 2; i++) {
+      const l = new THREE.PointLight(0xffffff, 0, 4, 2);
+      scene.add(l);
+      this.lightPool.push({ light: l, life: 0, max: 1, intensity: 0 });
+    }
+  }
+
+  _makePool(kind, n, factory) {
+    const list = [];
+    for (let i = 0; i < n; i++) {
+      const o = factory();
+      o.visible = false;
+      o.frustumCulled = false;
+      o.userData.item = null;
+      this.scene.add(o);
+      list.push(o);
+    }
+    this.pools[kind] = { list, next: 0 };
+  }
+
+  _acquire(kind) {
+    const p = this.pools[kind];
+    const len = p.list.length;
+    for (let k = 0; k < len; k++) {
+      const idx = (p.next + k) % len;
+      const o = p.list[idx];
+      if (!o.userData.item) { p.next = (idx + 1) % len; return o; }
+    }
+    // Todos ocupados: recicla el más viejo
+    const o = p.list[p.next];
+    p.next = (p.next + 1) % len;
+    if (o.userData.item) o.userData.item.stale = true;
+    o.userData.item = null;
+    return o;
+  }
+
+  _track(obj, data) {
+    const item = { obj, ...data };
+    obj.userData.item = item;
+    obj.visible = true;
+    this.items.push(item);
+    return item;
+  }
+
+  /** Compila de antemano los shaders de todos los efectos para que el primer disparo no trabe. */
+  prewarm(compile) {
+    const shown = [];
+    for (const p of Object.values(this.pools)) { p.list[0].visible = true; shown.push(p.list[0]); }
+    this.shellPool[0].visible = true; shown.push(this.shellPool[0]);
+    try { compile(); } catch (e) { console.warn('prewarm', e); }
+    for (const o of shown) o.visible = false;
   }
 
   setScale(heightPx) {
@@ -127,38 +211,48 @@ export class FX {
     this.smoke.setScale(heightPx);
   }
 
+  /** Destello de luz reciclado (no agrega luces nuevas a la escena). */
+  flashLight(pos, color = 0xffb060, intensity = 6, distance = 4, life = 0.06) {
+    let best = this.lightPool[0];
+    for (const l of this.lightPool) {
+      if (l.life <= 0) { best = l; break; }
+      if (l.life / l.max < best.life / best.max) best = l;
+    }
+    best.light.position.copy(pos);
+    best.light.color.setHex(color);
+    best.light.distance = distance;
+    best.light.intensity = intensity;
+    best.intensity = intensity;
+    best.life = life;
+    best.max = life;
+  }
+
   /** Fogonazo pegado a la boca del arma (muzzle es hijo de la cámara). */
   createMuzzleFlash(muzzle) {
-    const mat = new THREE.SpriteMaterial({
-      map: this.starTex,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      depthTest: false,
-      transparent: true,
-    });
-    const sprite = new THREE.Sprite(mat);
+    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: this.starTex, blending: THREE.AdditiveBlending, depthWrite: false, depthTest: false, transparent: true,
+    }));
     sprite.scale.setScalar(0.14);
     sprite.visible = false;
     sprite.renderOrder = 20;
     muzzle.add(sprite);
 
-    const coreMat = new THREE.SpriteMaterial({
-      map: this.glowTex,
-      color: 0xffffff,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      depthTest: false,
-      transparent: true,
-    });
-    const core = new THREE.Sprite(coreMat);
+    const core = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: this.glowTex, color: 0xffffff, blending: THREE.AdditiveBlending, depthWrite: false, depthTest: false, transparent: true,
+    }));
     core.scale.setScalar(0.09);
     core.visible = false;
     core.renderOrder = 21;
     muzzle.add(core);
+    return { sprite, core, muzzle, t: 0 };
+  }
 
-    const light = new THREE.PointLight(0xffb060, 0, 4);
-    muzzle.add(light);
-    return { sprite, core, light, muzzle, t: 0 };
+  disposeMuzzleFlash(flash) {
+    if (!flash) return;
+    flash.sprite.removeFromParent();
+    flash.core.removeFromParent();
+    flash.sprite.material.dispose();
+    flash.core.material.dispose();
   }
 
   showMuzzleFlash(flash, size = 0.14) {
@@ -168,28 +262,16 @@ export class FX {
     flash.sprite.scale.setScalar(size * (0.85 + Math.random() * 0.5));
     flash.core.scale.setScalar(size * 0.65);
     flash.sprite.material.rotation = Math.random() * Math.PI * 2;
-    flash.light.intensity = 6;
 
-    // Humo sutil de boca de cañón
-    if (flash.muzzle) {
-      flash.muzzle.getWorldPosition(tmpV);
-      flash.muzzle.getWorldDirection(tmpDir).negate();
-      for (let i = 0; i < 4; i++) {
-        this.smoke.emit({
-          pos: tmpV,
-          vel: {
-            x: tmpDir.x * (0.3 + Math.random() * 0.4) + (Math.random() - 0.5) * 0.25,
-            y: 0.2 + Math.random() * 0.25,
-            z: tmpDir.z * (0.3 + Math.random() * 0.4) + (Math.random() - 0.5) * 0.25,
-          },
-          color: 0xd0d4da,
-          size: 0.05,
-          sizeEnd: 0.25,
-          life: 0.6 + Math.random() * 0.4,
-          drag: 2.2,
-          alphaStart: 0.35,
-        });
-      }
+    flash.muzzle.getWorldPosition(tmpV);
+    this.flashLight(tmpV, 0xffb060, 6, 4, 0.07);
+
+    flash.muzzle.getWorldDirection(tmpDir).negate();
+    for (let i = 0; i < 3; i++) {
+      tmpVel.x = tmpDir.x * (0.3 + Math.random() * 0.4) + (Math.random() - 0.5) * 0.25;
+      tmpVel.y = 0.2 + Math.random() * 0.25;
+      tmpVel.z = tmpDir.z * (0.3 + Math.random() * 0.4) + (Math.random() - 0.5) * 0.25;
+      this.smoke.emit({ pos: tmpV, vel: tmpVel, color: 0xd0d4da, size: 0.05, sizeEnd: 0.25, life: 0.6 + Math.random() * 0.4, drag: 2.2, alphaStart: 0.3 });
     }
   }
 
@@ -199,277 +281,216 @@ export class FX {
       if (flash.t <= 0) {
         flash.sprite.visible = false;
         flash.core.visible = false;
-        flash.light.intensity = 0;
       }
     }
+  }
+
+  _sprite(pos, color, size, life, kind = 'sprite') {
+    const s = this._acquire('sprite');
+    s.material.color.setHex(color);
+    s.material.opacity = 1;
+    s.position.copy(pos);
+    s.scale.setScalar(size * 0.5);
+    this._track(s, { life, max: life, kind, size });
+    return s;
   }
 
   tracer(from, to, color = 0xffe08a, thickness = null) {
     const dist = from.distanceTo(to);
     if (dist < 0.02) return;
-    const w = thickness ?? (color === 0xff5050 ? 0.012 : 0.006);
-    const mat = new THREE.MeshBasicMaterial({
-      color,
-      transparent: true,
-      opacity: 0.95,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      toneMapped: false,
-    });
-    const mesh = new THREE.Mesh(this.tracerGeo, mat);
+    const w = thickness ?? 0.006;
+    const mesh = this._acquire('tracer');
+    mesh.material.color.setHex(color);
+    mesh.material.opacity = 0.95;
     mesh.position.copy(from);
     mesh.lookAt(to);
     mesh.scale.set(w, w, dist);
-    this.scene.add(mesh);
-    this.items.push({ obj: mesh, life: 0.06, max: 0.06, kind: 'tracer' });
-
-    // Destello en la punta
-    const tipMat = new THREE.SpriteMaterial({
-      map: this.glowTex,
-      color,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      transparent: true,
-    });
-    const tip = new THREE.Sprite(tipMat);
-    tip.position.copy(to);
-    tip.scale.setScalar(0.08);
-    this.scene.add(tip);
-    this.items.push({ obj: tip, life: 0.06, max: 0.06, kind: 'sprite', size: 0.08 });
+    this._track(mesh, { life: 0.06, max: 0.06, kind: 'tracer' });
+    this._sprite(to, color, 0.08, 0.06);
   }
 
   impact(point, color = 0xffd080, size = 0.2) {
-    const mat = new THREE.SpriteMaterial({
-      map: this.glowTex,
-      color,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      transparent: true,
-    });
-    const s = new THREE.Sprite(mat);
-    s.position.copy(point);
-    s.scale.setScalar(size * 0.5);
-    this.scene.add(s);
-    this.items.push({ obj: s, life: 0.16, max: 0.16, kind: 'sprite', size });
-
-    const count = 8 + Math.floor(Math.random() * 7);
-    const sparkColor = color === 0xff4040 ? 0xff5040 : 0xffb84d;
+    this._sprite(point, color, size, 0.16);
+    const count = 8 + Math.floor(Math.random() * 6);
+    const sparkColor = color === 0xff4040 ? 0xff5040 : color;
     for (let i = 0; i < count; i++) {
       const a = Math.random() * Math.PI * 2;
       const sp = 2 + Math.random() * 3;
-      this.sparks.emit({
-        pos: point,
-        vel: {
-          x: Math.cos(a) * sp * (0.4 + Math.random() * 0.6),
-          y: 1.0 + Math.random() * 3.0,
-          z: Math.sin(a) * sp * (0.4 + Math.random() * 0.6),
-        },
-        color: sparkColor,
-        size: 0.035,
-        sizeEnd: 0,
-        life: 0.25 + Math.random() * 0.25,
-        gravity: 9.8,
-        alphaStart: 1,
-      });
+      tmpVel.x = Math.cos(a) * sp * (0.4 + Math.random() * 0.6);
+      tmpVel.y = 1.0 + Math.random() * 3.0;
+      tmpVel.z = Math.sin(a) * sp * (0.4 + Math.random() * 0.6);
+      this.sparks.emit({ pos: point, vel: tmpVel, color: sparkColor, size: 0.035, sizeEnd: 0, life: 0.25 + Math.random() * 0.25, gravity: 9.8 });
+    }
+  }
+
+  /** Salpicadura de "sangre" (zombis, vampiros) o aceite (robots). */
+  blood(point, color = 0x8a0a0a, amount = 14, size = 0.05) {
+    for (let i = 0; i < amount; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = 1 + Math.random() * 2.5;
+      tmpVel.x = Math.cos(a) * sp;
+      tmpVel.y = 0.5 + Math.random() * 2.5;
+      tmpVel.z = Math.sin(a) * sp;
+      this.smoke.emit({ pos: point, vel: tmpVel, color, size, sizeEnd: size * 0.4, life: 0.35 + Math.random() * 0.35, gravity: 9.8, alphaStart: 0.95 });
     }
   }
 
   groundImpact(point) {
-    for (let i = 0; i < 5; i++) {
-      this.smoke.emit({
-        pos: point,
-        vel: { x: (Math.random() - 0.5) * 1.2, y: 0.6 + Math.random() * 0.9, z: (Math.random() - 0.5) * 1.2 },
-        color: 0xb8a890,
-        size: 0.1,
-        sizeEnd: 0.4,
-        life: 0.45 + Math.random() * 0.3,
-        drag: 3,
-        alphaStart: 0.4,
-      });
+    for (let i = 0; i < 4; i++) {
+      tmpVel.x = (Math.random() - 0.5) * 1.2; tmpVel.y = 0.6 + Math.random() * 0.9; tmpVel.z = (Math.random() - 0.5) * 1.2;
+      this.smoke.emit({ pos: point, vel: tmpVel, color: 0xb8a890, size: 0.1, sizeEnd: 0.4, life: 0.45 + Math.random() * 0.3, drag: 3, alphaStart: 0.4 });
     }
     for (let i = 0; i < 4; i++) {
-      this.sparks.emit({
-        pos: point,
-        vel: { x: (Math.random() - 0.5) * 3, y: 1.5 + Math.random() * 2, z: (Math.random() - 0.5) * 3 },
-        color: 0xffd080,
-        size: 0.03,
-        sizeEnd: 0,
-        life: 0.25,
-        gravity: 9.8,
-      });
+      tmpVel.x = (Math.random() - 0.5) * 3; tmpVel.y = 1.5 + Math.random() * 2; tmpVel.z = (Math.random() - 0.5) * 3;
+      this.sparks.emit({ pos: point, vel: tmpVel, color: 0xffd080, size: 0.03, sizeEnd: 0, life: 0.25, gravity: 9.8 });
     }
   }
 
-  explosion(pos, radius = 3.5, floorY = 0) {
-    // Flash central
-    const flashMat = new THREE.SpriteMaterial({
-      map: this.glowTex,
-      color: 0xffcc70,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      transparent: true,
-    });
-    const flash = new THREE.Sprite(flashMat);
-    flash.position.copy(pos);
-    flash.position.y += 0.2;
-    this.scene.add(flash);
-    this.items.push({ obj: flash, life: 0.35, max: 0.35, kind: 'expFlash', size: radius * 1.6 });
+  explosion(pos, radius = 3.5, floorY = 0, palette = 'fire') {
+    const acid = palette === 'acid';
+    const c1 = acid ? 0xb8ff40 : 0xffe070;
+    const c2 = acid ? 0x40c020 : 0xff7720;
+    const fire1 = acid ? 0x9cff30 : 0xffbb33;
+    const fire2 = acid ? 0x2f8a10 : 0xff3b10;
+    const smokeC = acid ? 0x3a4a22 : 0x3a3a3a;
 
-    // Luz temporal
-    const light = new THREE.PointLight(0xff9030, 40, radius * 4);
-    light.position.copy(pos);
-    light.position.y += 0.4;
-    this.scene.add(light);
-    this.lights.push({ light, life: 0.4, max: 0.4, intensity: 40 });
+    tmpV.copy(pos); tmpV.y += 0.2;
+    this._sprite(tmpV, acid ? 0xc8ff70 : 0xffcc70, radius * 1.6, 0.35, 'expFlash');
+    tmpV.y += 0.2;
+    this.flashLight(tmpV, acid ? 0x9cff40 : 0xff9030, 40, radius * 4, 0.4);
 
-    // Chispas rápidas
     for (let i = 0; i < 40; i++) {
       const th = Math.random() * Math.PI * 2;
       const sp = 6 + Math.random() * 6;
-      this.sparks.emit({
-        pos,
-        vel: { x: Math.cos(th) * sp, y: 2 + Math.random() * 8, z: Math.sin(th) * sp },
-        color: Math.random() < 0.5 ? 0xffe070 : 0xff7720,
-        size: 0.08,
-        sizeEnd: 0,
-        life: 0.4 + Math.random() * 0.5,
-        gravity: 9.8,
-      });
+      tmpVel.x = Math.cos(th) * sp; tmpVel.y = 2 + Math.random() * 8; tmpVel.z = Math.sin(th) * sp;
+      this.sparks.emit({ pos, vel: tmpVel, color: Math.random() < 0.5 ? c1 : c2, size: 0.08, sizeEnd: 0, life: 0.4 + Math.random() * 0.5, gravity: 9.8 });
     }
-
-    // Fuego
     for (let i = 0; i < 25; i++) {
       const th = Math.random() * Math.PI * 2;
       const sp = Math.random() * 3.5;
-      this.sparks.emit({
-        pos: { x: pos.x + (Math.random() - 0.5) * 0.4, y: pos.y + 0.15, z: pos.z + (Math.random() - 0.5) * 0.4 },
-        vel: { x: Math.cos(th) * sp, y: 1.5 + Math.random() * 3, z: Math.sin(th) * sp },
-        color: Math.random() < 0.5 ? 0xffbb33 : 0xff3b10,
-        size: 0.4,
-        sizeEnd: 1.2,
-        life: 0.3 + Math.random() * 0.3,
-        drag: 3,
-        alphaStart: 0.9,
-      });
+      tmpP.x = pos.x + (Math.random() - 0.5) * 0.4; tmpP.y = pos.y + 0.15; tmpP.z = pos.z + (Math.random() - 0.5) * 0.4;
+      tmpVel.x = Math.cos(th) * sp; tmpVel.y = 1.5 + Math.random() * 3; tmpVel.z = Math.sin(th) * sp;
+      this.sparks.emit({ pos: tmpP, vel: tmpVel, color: Math.random() < 0.5 ? fire1 : fire2, size: 0.4, sizeEnd: 1.2, life: 0.3 + Math.random() * 0.3, drag: 3, alphaStart: 0.9 });
     }
-
-    // Humo oscuro
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 18; i++) {
       const th = Math.random() * Math.PI * 2;
       const sp = Math.random() * 2.0;
-      this.smoke.emit({
-        pos: { x: pos.x + (Math.random() - 0.5) * 0.6, y: pos.y + 0.2, z: pos.z + (Math.random() - 0.5) * 0.6 },
-        vel: { x: Math.cos(th) * sp, y: 1.0 + Math.random() * 1.2, z: Math.sin(th) * sp },
-        color: 0x3a3a3a,
-        size: 0.5,
-        sizeEnd: 2.2,
-        life: 1.2 + Math.random() * 1.0,
-        drag: 1.2,
-        alphaStart: 0.55,
-      });
+      tmpP.x = pos.x + (Math.random() - 0.5) * 0.6; tmpP.y = pos.y + 0.2; tmpP.z = pos.z + (Math.random() - 0.5) * 0.6;
+      tmpVel.x = Math.cos(th) * sp; tmpVel.y = 1.0 + Math.random() * 1.2; tmpVel.z = Math.sin(th) * sp;
+      this.smoke.emit({ pos: tmpP, vel: tmpVel, color: smokeC, size: 0.5, sizeEnd: 2.2, life: 1.2 + Math.random() * 1.0, drag: 1.2, alphaStart: 0.55 });
     }
 
-    // Onda expansiva en el piso
-    const ringMat = new THREE.MeshBasicMaterial({
-      color: 0xffaa44,
-      transparent: true,
-      opacity: 0.85,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-      toneMapped: false,
-    });
-    const ring = new THREE.Mesh(this.ringGeo, ringMat);
+    const ring = this._acquire('ring');
+    ring.material.color.setHex(acid ? 0x9cff40 : 0xffaa44);
+    ring.material.opacity = 0.85;
     ring.position.set(pos.x, floorY + 0.03, pos.z);
     ring.scale.setScalar(0.1);
-    this.scene.add(ring);
-    this.items.push({ obj: ring, life: 0.35, max: 0.35, kind: 'ring', radius });
+    this._track(ring, { life: 0.35, max: 0.35, kind: 'ring', radius });
 
-    // Marca de quemado
-    const scorchMat = new THREE.MeshBasicMaterial({
-      map: this.scorchTex,
-      transparent: true,
-      opacity: 0.6,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -2,
-    });
-    const scorch = new THREE.Mesh(this.planeGeo, scorchMat);
+    const scorch = this._acquire('scorch');
+    scorch.material.opacity = 0.6;
     scorch.position.set(pos.x, floorY + 0.012, pos.z);
     scorch.scale.setScalar(radius * 1.15);
-    this.scene.add(scorch);
-    this.items.push({ obj: scorch, life: 6.0, max: 6.0, kind: 'scorch' });
+    this._track(scorch, { life: 6.0, max: 6.0, kind: 'scorch' });
   }
 
   spawnBeam(pos, color = 0x00e5ff) {
-    const mat = new THREE.MeshBasicMaterial({
-      map: this.beamTex,
-      color,
-      transparent: true,
-      opacity: 0.8,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-      toneMapped: false,
-    });
-    const beam = new THREE.Mesh(this.beamGeo, mat);
+    const beam = this._acquire('beam');
+    beam.material.color.setHex(color);
     beam.position.copy(pos);
     beam.scale.set(0.05, 1, 0.05);
-    this.scene.add(beam);
-    this.items.push({ obj: beam, life: 0.8, max: 0.8, kind: 'beam' });
+    this._track(beam, { life: 0.8, max: 0.8, kind: 'beam' });
 
-    const ringMat = new THREE.MeshBasicMaterial({
-      color,
-      transparent: true,
-      opacity: 0.8,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-      toneMapped: false,
-    });
-    const ring = new THREE.Mesh(this.ringGeo, ringMat);
+    const ring = this._acquire('ring');
+    ring.material.color.setHex(color);
     ring.position.set(pos.x, pos.y + 0.03, pos.z);
-    this.scene.add(ring);
-    this.items.push({ obj: ring, life: 0.65, max: 0.65, kind: 'ring', radius: 1.4 });
+    ring.scale.setScalar(0.1);
+    this._track(ring, { life: 0.65, max: 0.65, kind: 'ring', radius: 1.4 });
 
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 18; i++) {
       const a = Math.random() * Math.PI * 2;
       const r = 0.2 + Math.random() * 0.35;
-      this.sparks.emit({
-        pos: { x: pos.x + Math.cos(a) * r, y: pos.y + Math.random() * 0.4, z: pos.z + Math.sin(a) * r },
-        vel: { x: (Math.random() - 0.5) * 0.4, y: 1.8 + Math.random() * 2.4, z: (Math.random() - 0.5) * 0.4 },
-        color,
-        size: 0.06,
-        sizeEnd: 0,
-        life: 0.5 + Math.random() * 0.35,
-      });
+      tmpP.x = pos.x + Math.cos(a) * r; tmpP.y = pos.y + Math.random() * 0.4; tmpP.z = pos.z + Math.sin(a) * r;
+      tmpVel.x = (Math.random() - 0.5) * 0.4; tmpVel.y = 1.8 + Math.random() * 2.4; tmpVel.z = (Math.random() - 0.5) * 0.4;
+      this.sparks.emit({ pos: tmpP, vel: tmpVel, color, size: 0.06, sizeEnd: 0, life: 0.5 + Math.random() * 0.35 });
     }
   }
 
-  shell(worldPos, velocity, color = 0xc9a14a, floorY = 0) {
-    if (this.shells.length >= 40) {
-      const old = this.shells.shift();
-      this.scene.remove(old.mesh);
-      old.mesh.material.dispose();
+  /** Tierra que salta del piso (zombis que salen de abajo). */
+  dirt(pos, scale = 1) {
+    for (let i = 0; i < 16; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = Math.random() * 0.35 * scale;
+      tmpP.x = pos.x + Math.cos(a) * r; tmpP.y = pos.y + 0.05; tmpP.z = pos.z + Math.sin(a) * r;
+      tmpVel.x = Math.cos(a) * (0.5 + Math.random()); tmpVel.y = 1.5 + Math.random() * 2.5; tmpVel.z = Math.sin(a) * (0.5 + Math.random());
+      this.smoke.emit({ pos: tmpP, vel: tmpVel, color: Math.random() < 0.5 ? 0x4a3a28 : 0x2e2418, size: 0.07, sizeEnd: 0.03, life: 0.6 + Math.random() * 0.4, gravity: 9.8, alphaStart: 1 });
     }
+    for (let i = 0; i < 8; i++) {
+      tmpP.x = pos.x + (Math.random() - 0.5) * 0.6 * scale; tmpP.y = pos.y + 0.1; tmpP.z = pos.z + (Math.random() - 0.5) * 0.6 * scale;
+      tmpVel.x = (Math.random() - 0.5) * 0.6; tmpVel.y = 0.4 + Math.random() * 0.6; tmpVel.z = (Math.random() - 0.5) * 0.6;
+      this.smoke.emit({ pos: tmpP, vel: tmpVel, color: 0x6a5a48, size: 0.3, sizeEnd: 0.9, life: 0.9 + Math.random() * 0.5, drag: 1.5, alphaStart: 0.45 });
+    }
+  }
+
+  /** Niebla / humo de color (aparición y teletransporte de vampiros y fantasmas). */
+  mist(pos, color = 0x7a0f1e, height = 1.6, amount = 22) {
+    for (let i = 0; i < amount; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = Math.random() * 0.4;
+      tmpP.x = pos.x + Math.cos(a) * r; tmpP.y = pos.y + Math.random() * height; tmpP.z = pos.z + Math.sin(a) * r;
+      tmpVel.x = Math.cos(a) * 0.6; tmpVel.y = 0.2 + Math.random() * 0.6; tmpVel.z = Math.sin(a) * 0.6;
+      this.smoke.emit({ pos: tmpP, vel: tmpVel, color, size: 0.25, sizeEnd: 0.8, life: 0.6 + Math.random() * 0.5, drag: 1.8, alphaStart: 0.7 });
+    }
+    for (let i = 0; i < 10; i++) {
+      tmpP.x = pos.x + (Math.random() - 0.5) * 0.5; tmpP.y = pos.y + Math.random() * height; tmpP.z = pos.z + (Math.random() - 0.5) * 0.5;
+      tmpVel.x = (Math.random() - 0.5) * 2; tmpVel.y = Math.random() * 2; tmpVel.z = (Math.random() - 0.5) * 2;
+      this.sparks.emit({ pos: tmpP, vel: tmpVel, color, size: 0.05, sizeEnd: 0, life: 0.4 + Math.random() * 0.3 });
+    }
+  }
+
+  /** Brasas y ceniza (muerte de vampiros). */
+  ash(pos, height = 1.5, color = 0xff5a2a) {
+    tmpP.x = pos.x + (Math.random() - 0.5) * 0.4; tmpP.y = pos.y + Math.random() * height; tmpP.z = pos.z + (Math.random() - 0.5) * 0.4;
+    tmpVel.x = (Math.random() - 0.5) * 0.6; tmpVel.y = 0.6 + Math.random() * 1.2; tmpVel.z = (Math.random() - 0.5) * 0.6;
+    this.smoke.emit({ pos: tmpP, vel: tmpVel, color: 0x2a2626, size: 0.12, sizeEnd: 0.45, life: 0.8 + Math.random() * 0.6, drag: 1.0, alphaStart: 0.6 });
+    tmpVel.y += 0.8;
+    this.sparks.emit({ pos: tmpP, vel: tmpVel, color, size: 0.04, sizeEnd: 0, life: 0.6 + Math.random() * 0.5, drag: 0.5 });
+  }
+
+  spawnEffect(style, pos, color, scale = 1) {
+    if (style === 'rise') this.dirt(pos, scale);
+    else if (style === 'mist') this.mist(pos, color, 1.6 * scale);
+    else if (style === 'drop') { /* cae desde arriba: el impacto se ve al aterrizar */ }
+    else this.spawnBeam(pos, color);
+  }
+
+  shell(worldPos, velocity, color = 0xc9a14a, floorY = 0) {
     const isShotgun = color === 0xcc2222;
-    const mat = new THREE.MeshStandardMaterial({
-      color,
-      metalness: isShotgun ? 0.2 : 1.0,
-      roughness: isShotgun ? 0.45 : 0.25,
-    });
-    const mesh = new THREE.Mesh(this.shellGeo, mat);
+    const mesh = this.shellPool[this.shellNext];
+    this.shellNext = (this.shellNext + 1) % this.shellPool.length;
+    let s = this.shells.find(x => x.mesh === mesh);
+    if (!s) {
+      s = { mesh, vel: new THREE.Vector3(), ang: new THREE.Vector3() };
+      this.shells.push(s);
+    }
+    mesh.material = isShotgun ? this.redShellMat : this.brassMat;
     mesh.position.copy(worldPos);
     mesh.scale.setScalar(isShotgun ? 1.5 : 1.0);
-    this.scene.add(mesh);
-    this.shells.push({
-      mesh,
-      vel: velocity.clone(),
-      ang: new THREE.Vector3((Math.random() - 0.5) * 20, (Math.random() - 0.5) * 20, (Math.random() - 0.5) * 20),
-      floorY,
-      bounced: false,
-      life: 1.2,
-    });
+    mesh.visible = true;
+    s.vel.copy(velocity);
+    s.ang.set((Math.random() - 0.5) * 20, (Math.random() - 0.5) * 20, (Math.random() - 0.5) * 20);
+    s.floorY = floorY;
+    s.bounced = false;
+    s.life = 1.2;
+  }
+
+  clear() {
+    for (const it of this.items) {
+      if (!it.stale) { it.obj.visible = false; it.obj.userData.item = null; }
+    }
+    this.items.length = 0;
+    for (const s of this.shells) { s.mesh.visible = false; s.life = 0; }
+    for (const l of this.lightPool) { l.life = 0; l.light.intensity = 0; }
   }
 
   update(dt) {
@@ -479,18 +500,15 @@ export class FX {
     this.sparks.update(dt);
     this.smoke.update(dt);
 
-    for (let i = this.lights.length - 1; i >= 0; i--) {
-      const l = this.lights[i];
-      l.life -= dt;
-      l.light.intensity = l.intensity * Math.max(0, l.life / l.max);
-      if (l.life <= 0) {
-        this.scene.remove(l.light);
-        this.lights.splice(i, 1);
+    for (const l of this.lightPool) {
+      if (l.life > 0) {
+        l.life -= dt;
+        l.light.intensity = l.intensity * Math.max(0, l.life / l.max);
       }
     }
 
-    for (let i = this.shells.length - 1; i >= 0; i--) {
-      const s = this.shells[i];
+    for (const s of this.shells) {
+      if (s.life <= 0) continue;
       s.life -= dt;
       s.vel.y -= 9.8 * dt;
       s.mesh.position.addScaledVector(s.vel, dt);
@@ -510,44 +528,45 @@ export class FX {
           s.ang.set(0, 0, 0);
         }
       }
-      if (s.life <= 0) {
-        this.scene.remove(s.mesh);
-        s.mesh.material.dispose();
-        this.shells.splice(i, 1);
-      }
+      if (s.life <= 0) s.mesh.visible = false;
     }
 
-    for (let i = this.items.length - 1; i >= 0; i--) {
+    let w = 0;
+    for (let i = 0; i < this.items.length; i++) {
       const it = this.items[i];
+      if (it.stale) continue;
       it.life -= dt;
       const k = Math.max(0, it.life / it.max);
       const t = 1 - k;
+      const o = it.obj;
 
       if (it.kind === 'sprite') {
-        it.obj.material.opacity = k;
-        it.obj.scale.setScalar(it.size * (1.2 - k * 0.7));
+        o.material.opacity = k;
+        o.scale.setScalar(it.size * (1.2 - k * 0.7));
       } else if (it.kind === 'tracer') {
-        it.obj.material.opacity = k;
+        o.material.opacity = k;
       } else if (it.kind === 'expFlash') {
         const grow = t < 0.3 ? t / 0.3 : 1;
-        it.obj.scale.setScalar(it.size * grow);
-        it.obj.material.opacity = t < 0.3 ? 1 : Math.max(0, 1 - (t - 0.3) / 0.7);
+        o.scale.setScalar(it.size * grow);
+        o.material.opacity = t < 0.3 ? 1 : Math.max(0, 1 - (t - 0.3) / 0.7);
       } else if (it.kind === 'ring') {
-        it.obj.scale.setScalar(0.1 + t * it.radius);
-        it.obj.material.opacity = k * 0.85;
+        o.scale.setScalar(0.1 + t * it.radius);
+        o.material.opacity = k * 0.85;
       } else if (it.kind === 'scorch') {
-        it.obj.material.opacity = Math.min(0.6, k * 0.75);
+        o.material.opacity = Math.min(0.6, k * 0.75);
       } else if (it.kind === 'beam') {
-        const w = Math.sin(t * Math.PI);
-        it.obj.scale.set(w, 1, w);
-        it.obj.material.opacity = w * 0.85;
+        const wv = Math.sin(t * Math.PI);
+        o.scale.set(wv, 1, wv);
+        o.material.opacity = wv * 0.85;
       }
 
       if (it.life <= 0) {
-        this.scene.remove(it.obj);
-        it.obj.material.dispose();
-        this.items.splice(i, 1);
+        o.visible = false;
+        o.userData.item = null;
+        continue;
       }
+      this.items[w++] = it;
     }
+    this.items.length = w;
   }
 }
