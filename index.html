@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0f14">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>Game Armas · Modo offline</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22%3E%3Ccircle cx=%2250%22 cy=%2250%22 r=%2240%22 fill=%22none%22 stroke=%22%23ff5a1f%22 stroke-width=%2210%22/%3E%3Ccircle cx=%2250%22 cy=%2250%22 r=%228%22 fill=%22%23ff5a1f%22/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="css/style.css">
+  <script type="importmap">
+    { "imports": { "three": "./vendor/three.module.js" } }
+  </script>
+</head>
+<body>
+  <video id="camera-feed" playsinline muted autoplay></video>
+  <div id="no-camera-bg" hidden></div>
+
+  <!-- Menú inicial -->
+  <section id="menu" class="panel-screen">
+    <div class="menu-card">
+      <h1>GAME<span>ARMAS</span></h1>
+      <p class="sub">Modo offline · contra bots</p>
+
+      <h2>Elegí tu arma</h2>
+      <div id="weapon-list" class="weapon-list"></div>
+
+      <h2>Modo de cámara</h2>
+      <div id="mode-list" class="mode-list">
+        <label class="mode" id="mode-ar-label">
+          <input type="radio" name="mode" value="ar">
+          <span><b>Realidad aumentada</b><small id="ar-status">Comprobando…</small></span>
+        </label>
+        <label class="mode">
+          <input type="radio" name="mode" value="camera" checked>
+          <span><b>Cámara + giroscopio</b><small>Funciona en iPhone y Android</small></span>
+        </label>
+      </div>
+
+      <button id="start-btn" class="big-btn">JUGAR</button>
+      <p class="hint">Necesita HTTPS y permiso de cámara. En la PC podés probarlo con el mouse.</p>
+    </div>
+  </section>
+
+  <!-- HUD: también es la raíz del DOM overlay en WebXR -->
+  <div id="hud" hidden>
+    <div class="top-bar">
+      <div class="hp">
+        <div class="hp-label">VIDA <b id="hp-value">100</b></div>
+        <div class="hp-bar"><div id="hp-fill"></div></div>
+      </div>
+      <div class="stats">
+        <div>OLEADA <b id="wave-value">1</b></div>
+        <div>PUNTOS <b id="score-value">0</b></div>
+      </div>
+      <button id="exit-btn" class="small-btn" aria-label="Salir">✕</button>
+    </div>
+
+    <div id="crosshair"><i></i><i></i><i></i><i></i></div>
+    <div id="hitmarker"></div>
+    <div id="banner"></div>
+    <div id="damage-vignette"></div>
+    <div id="indicators"></div>
+    <div id="floaters"></div>
+
+    <div class="bottom-bar">
+      <div class="ammo">
+        <div id="weapon-name">Pistola</div>
+        <div><b id="ammo-value">12</b> / <span id="mag-value">12</span></div>
+      </div>
+      <button id="reload-btn" class="round-btn">↻</button>
+      <button id="fire-btn" class="round-btn fire">FUEGO</button>
+    </div>
+
+    <div id="gameover" class="overlay" hidden>
+      <div class="menu-card">
+        <h1>GAME <span>OVER</span></h1>
+        <p class="sub">Llegaste a la oleada <b id="go-wave">1</b></p>
+        <p class="score-big"><b id="go-score">0</b> puntos</p>
+        <p class="sub" id="go-detail"></p>
+        <button id="retry-btn" class="big-btn">JUGAR DE NUEVO</button>
+        <button id="menu-btn" class="link-btn">Volver al menú</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
