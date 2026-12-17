@@ -32,6 +32,70 @@ function sanitizeHorde(h) {
   return HORDE_SIZES.has(n) ? n : 50;
 }
 
+// ---------------------------------------------- Enemigos compartidos (modos contra bots)
+// El servidor decide qué enemigo aparece, cuánta vida tiene y quién lo mató.
+// Cada celular lo dibuja en su propia vista. Mantener en sincronía con js/enemies.js
+// (hp, points, revive, summon, boss, heavy de ENEMY_TYPES y pool/boss/swarm de THEMES).
+const BOT_TYPES = {
+  soldado: { hp: 100, points: 100 },
+  explorador: { hp: 60, points: 90 },
+  fantasma: { hp: 80, points: 130 },
+  pesado: { hp: 250, points: 200, heavy: true },
+  jefe: { hp: 600, points: 500, boss: true, heavy: true },
+  zombi: { hp: 90, points: 100, revive: true },
+  corredor: { hp: 60, points: 110 },
+  escupidor: { hp: 80, points: 120, revive: true },
+  tanque: { hp: 280, points: 220, heavy: true },
+  abominacion: { hp: 900, points: 600, boss: true, heavy: true, summon: 'zombi' },
+  arana: { hp: 45, points: 70 },
+  aranaLaser: { hp: 110, points: 140 },
+  reina: { hp: 750, points: 600, boss: true, summon: 'arana' },
+  vampiro: { hp: 110, points: 140 },
+  murcielago: { hp: 30, points: 60 },
+  conde: { hp: 800, points: 600, boss: true, summon: 'murcielago' },
+};
+
+const BOT_THEMES = {
+  zombis: { pool: [['zombi', 1, 0], ['corredor', 0.4, 2], ['escupidor', 0.3, 3], ['tanque', 0.14, 4]], boss: ['abominacion'] },
+  robots: { pool: [['soldado', 1, 0], ['explorador', 0.35, 3], ['fantasma', 0.3, 2], ['pesado', 0.15, 4]], boss: ['jefe'] },
+  aranas: { pool: [['arana', 1, 0], ['aranaLaser', 0.4, 2]], boss: ['reina'], swarm: 1.5 },
+  vampiros: { pool: [['vampiro', 1, 0], ['murcielago', 0.7, 1]], boss: ['conde'] },
+  mixto: {
+    pool: [['zombi', 1, 0], ['soldado', 0.8, 0], ['arana', 0.6, 1], ['vampiro', 0.5, 2], ['murcielago', 0.4, 2],
+      ['corredor', 0.3, 3], ['fantasma', 0.3, 3], ['escupidor', 0.25, 3], ['aranaLaser', 0.25, 4], ['tanque', 0.12, 5], ['pesado', 0.12, 5]],
+    boss: ['abominacion', 'jefe', 'reina', 'conde'],
+  },
+};
+
+const BOT_TICK_MS = 250;
+const BOT_MAX_ALIVE = 14;
+const BOT_COUNTDOWN_MS = 3000;
+// Un zombi en el piso tarda 3,2 s + 0,9 s en levantarse en el celular. El servidor espera un poco
+// más: así un disparo que en tu pantalla todavía lo remata también lo remata acá.
+const BOT_REVIVE_MS = 4100 + 500;
+const BOT_MAX_DMG = 400;
+
+function pickBotType(themeKey, wave, aliveTypes) {
+  const theme = BOT_THEMES[themeKey] || BOT_THEMES.zombis;
+  const opts = theme.pool.filter(([, , min]) => wave >= min);
+  let total = 0;
+  for (const [, w] of opts) total += w;
+  let r = Math.random() * total;
+  for (const [t, w] of opts) {
+    r -= w;
+    if (r <= 0) {
+      if (BOT_TYPES[t].heavy && aliveTypes.includes(t)) return opts[0][0];
+      return t;
+    }
+  }
+  return opts[0][0];
+}
+
+function pickBotBoss(themeKey) {
+  const b = (BOT_THEMES[themeKey] || BOT_THEMES.zombis).boss;
+  return b[Math.floor(Math.random() * b.length)];
+}
+
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const rooms = new Map();
 
@@ -57,6 +121,7 @@ function serializeRoom(room) {
     remaining: room.remaining,
     totalKills: room.totalKills,
     remainingMs: room.endsAt ? Math.max(0, room.endsAt - Date.now()) : null,
+    startInMs: room.botStartAt ? Math.max(0, room.botStartAt - Date.now()) : null,
     hasPassword: Boolean(room.password),
     hostId: room.hostId,
     status: room.status,
@@ -160,6 +225,8 @@ function finalizeRemove(roomId, playerId) {
 function clearRoomTimers(room) {
   if (room.timer) { clearTimeout(room.timer); room.timer = null; }
   room.endsAt = null;
+  room.botStartAt = null;
+  if (room.bots) room.bots.clear();
 }
 
 function ranking(room) {
@@ -185,6 +252,98 @@ function checkHordeWipe(room) {
   if (players.length && players.every((p) => p.down)) finishBots(room, 'defeat');
 }
 
+function serializeBot(b) {
+  return { id: b.id, type: b.type, w: b.wave, hp: b.hp, near: b.near ?? null, downed: b.downed };
+}
+
+function spawnBot(room, type, wave, near = null) {
+  const def = BOT_TYPES[type];
+  if (!def) return null;
+  const now = Date.now();
+  const bot = {
+    id: room.nextBotId++,
+    type,
+    wave,
+    hp: def.hp,
+    maxHp: def.hp,
+    near,
+    downed: false,
+    revived: false,
+    reviveAt: 0,
+    summonAt: def.summon ? now + 5000 + Math.random() * 2000 : 0,
+  };
+  room.bots.set(bot.id, bot);
+  room.botsSpawned++;
+  broadcast(room, { type: 'bot_spawn', bot: serializeBot(bot) });
+  return bot;
+}
+
+function activePlayers(room) {
+  let n = 0;
+  for (const p of room.players.values()) if (p.connected !== false) n++;
+  return Math.max(1, n);
+}
+
+/** Ritmo de aparición de una sala contra bots. Corre cada BOT_TICK_MS. */
+function tickBots(room, now) {
+  if (room.status !== 'playing' || !room.botStartAt || now < room.botStartAt) return;
+  const horde = room.mode === 'horde';
+  const killed = room.totalKills;
+  const progress = horde
+    ? killed / room.hordeSize
+    : Math.min(1, (now - room.botStartAt) / (room.duration * 1000));
+  if (!horde && now >= room.endsAt) return;
+  const wave = 1 + Math.floor(progress * 8);
+  const budget = () => (horde ? room.hordeSize - room.botsSpawned : Infinity);
+
+  // Zombis que se levantan
+  for (const b of room.bots.values()) {
+    if (b.downed && now >= b.reviveAt) {
+      b.downed = false;
+      b.revived = true;
+      b.hp = Math.round(b.maxHp * 0.5);
+    }
+  }
+
+  // Jefes: en la horda según las bajas, en la carrera uno a mitad de tiempo
+  let bossDue = false;
+  if (horde && room.bossMarks.length && killed >= room.bossMarks[0]) {
+    room.bossMarks.shift();
+    bossDue = true;
+  } else if (!horde && !room.raceBossDone && progress >= 0.5) {
+    room.raceBossDone = true;
+    bossDue = true;
+  }
+  if (bossDue && budget() > 0) spawnBot(room, pickBotBoss(room.theme), wave);
+
+  // Invocaciones de los jefes
+  for (const b of [...room.bots.values()]) {
+    const def = BOT_TYPES[b.type];
+    if (!def.summon || now < b.summonAt) continue;
+    b.summonAt = now + 6500 + Math.random() * 2000;
+    for (let i = 0; i < 2 && room.bots.size < BOT_MAX_ALIVE && budget() > 0; i++) {
+      spawnBot(room, def.summon, wave, b.id);
+    }
+  }
+
+  // Enemigos comunes: más jugadores, más enemigos a la vez
+  const factor = 1 + 0.5 * (activePlayers(room) - 1);
+  const swarm = BOT_THEMES[room.theme]?.swarm ?? 1;
+  const maxAlive = Math.min(BOT_MAX_ALIVE, Math.round(Math.min(3 + Math.floor(progress * 4), 7) * swarm * factor));
+  if (room.bots.size >= maxAlive || budget() <= 0 || now < room.botNextSpawnAt) return;
+  const aliveTypes = Array.from(room.bots.values(), (b) => b.type);
+  spawnBot(room, pickBotType(room.theme, wave, aliveTypes), wave);
+  room.botNextSpawnAt = now + ((700 + Math.random() * 900) / swarm) / factor;
+}
+
+function streakMult(streak) {
+  return streak >= 4 ? 2.5 : streak === 3 ? 2 : streak === 2 ? 1.5 : 1;
+}
+
+function sendBotSync(ws, room) {
+  send(ws, { type: 'bot_sync', bots: Array.from(room.bots.values(), serializeBot) });
+}
+
 function newPlayer(ws, id, msg, team) {
   return {
     id,
@@ -200,6 +359,8 @@ function newPlayer(ws, id, msg, team) {
     deaths: 0,
     score: 0,
     down: false,
+    streak: 0,
+    lastKillAt: 0,
     respawnTimer: null,
     disconnectTimer: null,
   };
@@ -290,6 +451,12 @@ function handleMessage(ws, raw) {
       remaining: null,
       totalKills: 0,
       bossMarks: [],
+      bots: new Map(),
+      nextBotId: 1,
+      botsSpawned: 0,
+      botNextSpawnAt: 0,
+      botStartAt: null,
+      raceBossDone: false,
       endsAt: null,
       timer: null,
       players: new Map(),
@@ -320,6 +487,7 @@ function handleMessage(ws, raw) {
     ws.data.id = oldId;
     ws.data.roomId = room.id;
     send(ws, { type: 'joined', playerId: oldId, room: serializeRoom(room) });
+    if (room.status === 'playing' && MODES[room.mode].kind === 'bots') sendBotSync(ws, room);
     broadcast(room, { type: 'room_state', room: serializeRoom(room) });
     return;
   }
@@ -356,6 +524,10 @@ function handleMessage(ws, raw) {
     room.players.set(playerId, player);
     ws.data.roomId = room.id;
     send(ws, { type: 'joined', playerId, room: serializeRoom(room) });
+    if (room.status === 'playing' && MODES[room.mode].kind === 'bots') {
+      send(ws, { type: 'game_started', room: serializeRoom(room) });
+      sendBotSync(ws, room);
+    }
     broadcast(room, { type: 'room_state', room: serializeRoom(room) });
     return;
   }
@@ -418,10 +590,19 @@ function handleMessage(ws, raw) {
       p.deaths = 0;
       p.score = 0;
       p.down = false;
+      p.streak = 0;
+      p.lastKillAt = 0;
+    }
+    if (MODES[room.mode].kind === 'bots') {
+      room.nextBotId = 1;
+      room.botsSpawned = 0;
+      room.botNextSpawnAt = 0;
+      room.raceBossDone = false;
+      room.botStartAt = Date.now() + BOT_COUNTDOWN_MS;
     }
     if (room.mode === 'race') {
-      room.endsAt = Date.now() + room.duration * 1000 + 3000; // +3 s de cuenta regresiva
-      room.timer = setTimeout(() => finishBots(room, 'time'), room.duration * 1000 + 3000);
+      room.endsAt = Date.now() + room.duration * 1000 + BOT_COUNTDOWN_MS;
+      room.timer = setTimeout(() => finishBots(room, 'time'), room.duration * 1000 + BOT_COUNTDOWN_MS);
     }
     const serialized = serializeRoom(room);
     broadcast(room, { type: 'game_started', room: serialized });
@@ -449,28 +630,50 @@ function handleMessage(ws, raw) {
   }
 
   // ---------------------------------------------- Modos contra bots
-  if (msg.type === 'bot_kill') {
+  if (msg.type === 'bot_hit') {
     if (room.status !== 'playing' || MODES[room.mode].kind !== 'bots') return;
-    const pts = Math.max(0, Math.min(3000, Math.round(Number(msg.points) || 0)));
+    const bot = room.bots.get(Number(msg.id));
+    if (!bot) return; // ya lo mató otro
+    const head = !!msg.head;
+    const boom = !!msg.boom;
+    const dmg = Math.max(0, Math.min(BOT_MAX_DMG, Math.round(Number(msg.dmg) || 0)));
+    const def = BOT_TYPES[bot.type];
+
+    if (bot.downed) bot.hp = 0; // en el piso, cualquier golpe lo remata
+    else bot.hp -= dmg;
+
+    if (bot.hp > 0) {
+      broadcast(room, { type: 'bot_hp', id: bot.id, hp: bot.hp });
+      return;
+    }
+    if (def.revive && !bot.revived && !bot.downed && !head) {
+      bot.downed = true;
+      bot.hp = 1;
+      bot.reviveAt = Date.now() + BOT_REVIVE_MS;
+      broadcast(room, { type: 'bot_down', id: bot.id, by: player.id });
+      return;
+    }
+
+    // Baja confirmada: el punto es para quien llegó primero
+    room.bots.delete(bot.id);
+    const now = Date.now();
+    player.streak = now - player.lastKillAt < 3000 ? player.streak + 1 : 1;
+    player.lastKillAt = now;
+    const pts = Math.round((def.points + (boom || head ? 50 : 0)) * streakMult(player.streak));
     player.kills++;
     player.score += pts;
     room.totalKills++;
-    let boss = false;
-    if (room.mode === 'horde') {
-      room.remaining = Math.max(0, room.remaining - 1);
-      const killed = room.hordeSize - room.remaining;
-      if (room.bossMarks.length && killed >= room.bossMarks[0]) {
-        room.bossMarks.shift();
-        boss = true;
-      }
-    }
+    if (room.mode === 'horde') room.remaining = Math.max(0, room.hordeSize - room.totalKills);
     broadcast(room, {
       type: 'coop_update',
+      eid: bot.id,
       by: player.id,
       byName: player.name,
-      enemy: String(msg.enemy || '').slice(0, 24),
-      head: !!msg.head,
-      boss,
+      enemy: bot.type,
+      head,
+      boom,
+      pts,
+      streak: player.streak,
       room: serializeRoom(room),
     });
     if (room.mode === 'horde' && room.remaining <= 0) finishBots(room, 'victory');
@@ -565,6 +768,13 @@ function handleMessage(ws, raw) {
     }
   }
 }
+
+setInterval(() => {
+  const now = Date.now();
+  for (const room of rooms.values()) {
+    if (room.status === 'playing' && MODES[room.mode].kind === 'bots') tickBots(room, now);
+  }
+}, BOT_TICK_MS);
 
 const server = Bun.serve({
   port: PORT,

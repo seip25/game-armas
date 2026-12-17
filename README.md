@@ -69,8 +69,12 @@ Salas con código, contraseña opcional y link para compartir (WhatsApp). Servid
 | Modo | Cómo funciona |
 | --- | --- |
 | 1 vs 1 / Equipos / Todos contra todos | Contra personas reales: MediaPipe Pose detecta cuerpo y cabeza en la cámara. |
-| **Carrera** (1, 2 o 3 min) | Cada uno pelea contra sus propios bots en su lugar; gana quien sume más puntos. Caer resta 100 y volvés en 3 s. |
-| **Horda cooperativa** (30, 50, 100 o 150) | Entre todos eliminan la horda (contador compartido). Aparecen jefes a mitad de camino. Si caen todos a la vez, gana la horda. |
+| **Carrera** (1, 2 o 3 min) | Todos pelean contra los mismos enemigos; la baja es de quien lo remata primero y gana quien sume más puntos. A mitad de tiempo aparece un jefe. Caer resta 100 y volvés en 3 s. |
+| **Horda cooperativa** (30, 50, 100 o 150) | Entre todos eliminan la misma horda. Aparecen jefes a mitad de camino. Si caen todos a la vez, gana la horda. |
+
+En los modos contra bots los enemigos son **compartidos**: el servidor decide cuáles aparecen, cuánta vida tienen y quién los mató, y cada celular los dibuja en su propio espacio (no coinciden en el lugar físico). Si otro jugador le pega a un enemigo, ves bajar su vida; si lo mata, desaparece también en tu pantalla. Con más jugadores aparecen más enemigos a la vez. Se puede entrar a mitad de partida.
+
+La tabla de enemigos del servidor (`BOT_TYPES` y `BOT_THEMES` en `server/index.js`) tiene que coincidir con `ENEMY_TYPES` y `THEMES` de `js/enemies.js`.
 
 Para probar local: `bun run server/index.js` y abrí `http://localhost:8080/?nocam&ws=ws://127.0.0.1:3006/ws`.
 
@@ -83,5 +87,4 @@ Para probar local: `bun run server/index.js` y abrí `http://localhost:8080/?noc
 
 ## Próximos pasos
 
-- Integración en Next.js con un iframe a pantalla completa.
 - Integración en Next.js con un iframe a pantalla completa (`allow="camera; xr-spatial-tracking; accelerometer; gyroscope"`).

@@ -75,6 +75,14 @@ export class OnlineClient {
         } else if (msg.type === 'coop_update') {
           this.room = msg.room;
           this.cb.onCoopUpdate?.(msg);
+        } else if (msg.type === 'bot_spawn') {
+          this.cb.onBotSpawn?.(msg.bot);
+        } else if (msg.type === 'bot_hp') {
+          this.cb.onBotHp?.(msg);
+        } else if (msg.type === 'bot_down') {
+          this.cb.onBotDown?.(msg);
+        } else if (msg.type === 'bot_sync') {
+          this.cb.onBotSync?.(msg.bots || []);
         } else if (msg.type === 'coop_down') {
           this.room = msg.room;
           this.cb.onCoopDown?.(msg);
@@ -168,8 +176,9 @@ export class OnlineClient {
     this.send({ type: 'room_settings', ...settings });
   }
 
-  sendBotKill(points, head, enemy) {
-    this.send({ type: 'bot_kill', points, head, enemy });
+  /** Daño a un enemigo compartido. El servidor decide si muere y para quién es la baja. */
+  sendBotHit(id, dmg, head, boom) {
+    this.send({ type: 'bot_hit', id, dmg, head, boom });
   }
 
   sendDown() {

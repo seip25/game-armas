@@ -168,7 +168,11 @@ const state = {
   theme: localStorage.getItem('ga_theme') || 'zombis',
   coop: null,             // null | 'race' | 'horde' (online contra bots)
   coopEndAt: 0, coopStartAt: 0, coopDown: false, coopRespawnT: 0, coopLastCount: -1,
+  coopReady: false,       // la vista ya está armada para recibir enemigos del servidor
+  coopPending: [],        // enemigos que llegaron mientras se armaba la vista
 };
+/** Enemigos compartidos de los modos contra bots: id del servidor → Enemy local. */
+const netEnemies = new Map();
 if (!THEMES[state.theme]) state.theme = 'zombis';
 buildShowcase(state.theme);
 
@@ -201,6 +205,10 @@ const online = new OnlineClient({
   onGameOver(msg) { handleOnlineGameOver(msg); },
   onCoopUpdate(msg) { handleCoopUpdate(msg); },
   onCoopDown(msg) { handleCoopDown(msg); },
+  onBotSpawn(bot) { handleBotSpawn(bot); },
+  onBotHp(msg) { netEnemies.get(msg.id)?.netSetHp(msg.hp); },
+  onBotDown(msg) { if (msg.by !== online.playerId) netEnemies.get(msg.id)?.netDown(); },
+  onBotSync(bots) { handleBotSync(bots); },
   onError(message) { setOnlineMsg(message, true); },
   onClose(reason) {
     if (state.mode === 'online' || !ui.lobby.hidden) {
@@ -792,6 +800,7 @@ function clearEntities() {
   for (const p of state.pickups) p.dispose();
   for (const g of state.grenadesLive) g.dispose();
   state.enemies = [];
+  netEnemies.clear();
   state.pickups = [];
   state.grenadesLive = [];
   state.gaze = { target: null, t: 0 };
@@ -950,11 +959,7 @@ function collectPickup(pickup) {
 }
 
 function updateWaves(dt) {
-  if (state.coop === 'horde') { updateHordeSpawns(dt); return; }
-  if (state.coop === 'race') {
-    const now = performance.now();
-    if (now < state.coopStartAt || now >= state.coopEndAt) return;
-  }
+  if (state.coop) return; // online contra bots: los enemigos los manda el servidor
   const alive = state.enemies.filter(e => e.alive).length;
   const swarm = THEMES[state.theme]?.swarm ?? 1;
   if (state.spawnQueue > 0) {
@@ -968,36 +973,16 @@ function updateWaves(dt) {
   } else if (alive === 0) {
     state.waveDelay -= dt;
     if (state.waveDelay <= 0) {
-      if (state.wave > 0 && !state.coop) {
+      if (state.wave > 0) {
         state.score += 250;
         flashText(window.innerWidth / 2, window.innerHeight * 0.36, '+250 oleada', 'head');
       }
       nextWave();
-      state.waveDelay = state.coop ? 1.2 : 2.5;
+      state.waveDelay = 2.5;
     }
   }
 }
 
-/** Horda cooperativa: cada celular genera enemigos mientras queden en el contador compartido. */
-function updateHordeSpawns(dt) {
-  if (performance.now() < state.coopStartAt) return;
-  const room = online.room;
-  if (!room || room.status !== 'playing') return;
-  const remaining = room.remaining ?? 0;
-  const size = room.hordeSize || 50;
-  const progress = 1 - remaining / size;
-  const newWave = 1 + Math.floor(progress * 8);
-  if (newWave !== state.wave) state.wave = newWave;
-  const alive = state.enemies.filter(e => e.alive).length;
-  const swarm = THEMES[state.theme]?.swarm ?? 1;
-  const maxAlive = Math.round(Math.min(3 + Math.floor(progress * 4), 7) * swarm);
-  if (remaining - alive <= 0 || alive >= maxAlive) return;
-  state.spawnTimer -= dt;
-  if (state.spawnTimer <= 0) {
-    spawnEnemy();
-    state.spawnTimer = (0.7 + Math.random() * 0.9) / swarm;
-  }
-}
 // ---------------------------------------------------------------- Combate y granadas
 function addKillFeed(text, head = false) {
   const d = document.createElement('div');
@@ -1011,8 +996,12 @@ function addKillFeed(text, head = false) {
 function registerHit(enemy, dmg, head = false, point = null, impulseDir = null, boom = false) {
   if (!enemy.alive) return false;
   state.hits++;
+  // Online contra bots: el servidor lleva la vida de verdad. Acá se muestra el golpe al instante
+  // y la baja (puntos, racha, botín) llega cuando el servidor la confirma.
+  const net = state.coop && enemy.netId != null;
+  if (net) online.sendBotHit(enemy.netId, dmg, head, boom);
   const killed = enemy.hit(dmg, impulseDir, head);
-  if (!state.coop) state.score += head ? 25 : 10; // en online solo suman las bajas (igual que el servidor)
+  if (!state.coop) state.score += head ? 25 : 10;
 
   if (point) {
     const sp = toScreen(point);
@@ -1032,42 +1021,55 @@ function registerHit(enemy, dmg, head = false, point = null, impulseDir = null, 
   }
 
   if (killed) {
-    state.kills++;
-    if (head) state.headshots++;
-    state.streak = state.streakTimer > 0 ? state.streak + 1 : 1;
-    state.streakTimer = 3.0;
-    state.bestStreak = Math.max(state.bestStreak, state.streak);
-    state.mult = state.streak >= 4 ? 2.5 : state.streak === 3 ? 2 : state.streak === 2 ? 1.5 : 1;
-
-    const base = (enemy.cfg.points ?? 100) + (boom ? 50 : head ? 50 : 0);
-    const pts = Math.round(base * state.mult);
-    state.score += pts;
-    if (state.coop) online.sendBotKill(pts, head, enemy.cfg.name);
-
-    if (state.streak >= 2) {
-      const titles = { 2: 'DOBLE ×1.5', 3: 'TRIPLE ×2' };
-      ui.streak.textContent = titles[state.streak] || '¡IMPARABLE! ×2.5';
-      playAnim(ui.streak, ANIM.streak);
-      sfx.streak();
-    }
-
-    const multTxt = state.mult > 1 ? ` ×${state.mult}` : '';
-    const how = boom ? 'EXPLOSIÓN' : head ? 'CABEZA' : 'BAJA';
-    addKillFeed(`${enemy.cfg.name} · ${how}${multTxt}`, head || boom);
-
-    sfx.kill();
-    vibrate([20, 30, 40]);
-
-    // Drops en el piso
-    const dropPos = enemy.root.position.clone();
-    dropPos.y = currentFloorY();
-    const granChance = enemy.isBoss ? 1.0 : enemy.cfg.heavy ? 0.6 : 0.16;
-    if (Math.random() < granChance) spawnPickup('grenade', dropPos);
-    else if (Math.random() < (state.coop ? 0.16 : 0.12)) spawnPickup('medkit', dropPos);
+    enemy.killedHere = true;
+    if (!net) creditKill(enemy, head, boom);
   }
   return killed;
 }
-function explodeAt(pos, radius = null, palette = 'fire') {
+
+const streakMult = (n) => (n >= 4 ? 2.5 : n === 3 ? 2 : n === 2 ? 1.5 : 1);
+
+/**
+ * Baja propia: contador, racha, cartel y botín.
+ * Offline se calcula acá; online llegan los puntos y la racha que contó el servidor.
+ */
+function creditKill(enemy, head, boom, serverPts = null, serverStreak = null) {
+  state.kills++;
+  if (head) state.headshots++;
+  state.streak = serverStreak ?? (state.streakTimer > 0 ? state.streak + 1 : 1);
+  state.streakTimer = 3.0;
+  state.bestStreak = Math.max(state.bestStreak, state.streak);
+  state.mult = streakMult(state.streak);
+
+  const cfg = enemy?.cfg;
+  if (serverPts == null) {
+    const base = (cfg?.points ?? 100) + (boom ? 50 : head ? 50 : 0);
+    state.score += Math.round(base * state.mult);
+  }
+
+  if (state.streak >= 2) {
+    const titles = { 2: 'DOBLE ×1.5', 3: 'TRIPLE ×2' };
+    ui.streak.textContent = titles[state.streak] || '¡IMPARABLE! ×2.5';
+    playAnim(ui.streak, ANIM.streak);
+    sfx.streak();
+  }
+
+  const multTxt = state.mult > 1 ? ` ×${state.mult}` : '';
+  const how = boom ? 'EXPLOSIÓN' : head ? 'CABEZA' : 'BAJA';
+  addKillFeed(`${cfg?.name ?? 'Enemigo'} · ${how}${multTxt}`, head || boom);
+
+  sfx.kill();
+  vibrate([20, 30, 40]);
+
+  // Drops en el piso
+  if (!enemy) return;
+  const dropPos = enemy.root.position.clone();
+  dropPos.y = currentFloorY();
+  const granChance = enemy.isBoss ? 1.0 : cfg.heavy ? 0.6 : 0.16;
+  if (Math.random() < granChance) spawnPickup('grenade', dropPos);
+  else if (Math.random() < (state.coop ? 0.16 : 0.12)) spawnPickup('medkit', dropPos);
+}
+function explodeAt(pos, radius = null, palette = 'fire', hurtEnemies = true) {
   const rad = radius ?? (state.mode === 'ar' ? 2.2 : 3.5);
   const floorY = currentFloorY();
   fx.explosion(pos, rad, floorY, palette);
@@ -1079,7 +1081,7 @@ function explodeAt(pos, radius = null, palette = 'fire') {
   vibrate([60, 40, 120]);
 
   for (const enemy of state.enemies) {
-    if (!enemy.alive) continue;
+    if (!hurtEnemies || !enemy.alive) continue;
     const center = enemy.centerWorld(new THREE.Vector3());
     const d = center.distanceTo(pos);
     if (d < rad) {
@@ -1381,12 +1383,16 @@ const enemyCtx = {
     return findSpawnPos(ar ? 1.8 : 3.5, ar ? 3.8 : 7.5, 1.0);
   },
   spawnMinion(type, pos, count) {
+    if (state.coop) return; // online: las invocaciones las manda el servidor
     const alive = state.enemies.filter(e => e.alive).length;
     if (alive >= 9) return;
     for (let i = 0; i < count; i++) spawnEnemy(type, false, pos);
   },
   onDeathExplode(enemy) {
-    explodeAt(enemy.centerWorld(new THREE.Vector3()), state.mode === 'ar' ? 1.6 : 2.6, 'acid');
+    // Online, el Tanque explota en todas las pantallas pero solo la de quien lo mató daña a los demás
+    // enemigos: si no, ese daño llegaría al servidor una vez por jugador.
+    const hurt = !state.coop || !!enemy.killedHere;
+    explodeAt(enemy.centerWorld(new THREE.Vector3()), state.mode === 'ar' ? 1.6 : 2.6, 'acid', hurt);
   },
   onRise(enemy) { sfx.growl(); fx.dirt(enemy.root.position, 0.6); },
   onLand(enemy) { fx.groundImpact(enemy.root.position); sfx.land(); },
@@ -1417,13 +1423,15 @@ function gameOver() {
 // ---------------------------------------------------------------- Online contra bots (carrera / horda)
 async function startCoopPlay(room) {
   state.coop = room.mode;
+  state.coopReady = false;
+  state.coopPending = [];
   state.theme = THEMES[room.theme] ? room.theme : 'zombis';
   state.mode = 'camera'; // el inicio llega por la red (sin toque), y WebXR necesita un toque del usuario
   ui.lobby.hidden = true;
   await setupCameraView();
   newGame();
   const now = performance.now();
-  state.coopStartAt = now + 3000;
+  state.coopStartAt = now + (room.startInMs ?? 3000);
   state.coopEndAt = room.mode === 'race' ? now + (room.remainingMs ?? room.duration * 1000 + 3000) : 0;
   state.coopLastCount = -1;
   state.coopRaceOver = false;
@@ -1431,12 +1439,21 @@ async function startCoopPlay(room) {
   ui.statBLabel.textContent = room.mode === 'race' ? 'PUNTOS' : 'BAJAS';
   ui.retry.hidden = true;
   ui.coopBoard.hidden = false;
-  renderCoopBoard(room);
+  renderCoopBoard(online.room || room);
   updateHUD();
+  state.coopReady = true;
+  const pending = state.coopPending;
+  state.coopPending = [];
+  for (const item of pending) {
+    if (item.sync) handleBotSync(item.sync);
+    else handleBotSpawn(item.bot);
+  }
 }
 
 function leaveCoopPlay() {
   state.coop = null;
+  state.coopReady = false;
+  state.coopPending = [];
   state.coopDown = false;
   state.running = false;
   state.phase = 'idle';
@@ -1469,6 +1486,11 @@ const esc = (t) => String(t).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt
 function renderCoopBoard(room) {
   if (!room || !state.coop) return;
   const me = online.playerId;
+  const mine = room.players.find(p => p.id === me);
+  if (mine) {
+    state.score = mine.score;
+    state.kills = mine.kills;
+  }
   const players = [...room.players].sort((a, b) => (b.score - a.score) || (b.kills - a.kills));
   let head;
   if (room.mode === 'horde') {
@@ -1487,12 +1509,53 @@ function renderCoopBoard(room) {
 
 function handleCoopUpdate(msg) {
   if (!state.coop) return;
-  renderCoopBoard(msg.room);
-  if (msg.by !== online.playerId && msg.enemy) {
-    addKillFeed(`${msg.byName} → ${msg.enemy}${msg.head ? ' (CABEZA)' : ''}`, msg.head);
+  const mine = msg.by === online.playerId;
+  const enemy = netEnemies.get(msg.eid) || null;
+  netEnemies.delete(msg.eid);
+  if (!state.coopReady) {
+    state.coopPending = state.coopPending.filter(it => it.bot?.id !== msg.eid);
+    for (const it of state.coopPending) if (it.sync) it.sync = it.sync.filter(b => b.id !== msg.eid);
   }
-  if (msg.boss && state.phase === 'play') {
-    spawnEnemy(null, true);
+  // Lo mató otro, o en esta pantalla todavía no había muerto
+  if (enemy?.alive) enemy.netKill(msg.head);
+  if (mine) creditKill(enemy, msg.head, msg.boom, msg.pts, msg.streak);
+  else {
+    const name = ENEMY_TYPES[msg.enemy]?.name || msg.enemy;
+    addKillFeed(`${msg.byName} → ${name}${msg.head ? ' (CABEZA)' : ''}`, msg.head);
+  }
+  renderCoopBoard(msg.room);
+  updateHUD();
+}
+
+/** El servidor hizo aparecer un enemigo compartido. Cada celular lo ubica en su propio espacio. */
+function handleBotSpawn(bot) {
+  if (!state.coop || !bot) return;
+  if (!state.coopReady) { state.coopPending.push({ bot }); return; }
+  if (netEnemies.has(bot.id)) return;
+  const near = bot.near != null ? netEnemies.get(bot.near) : null;
+  state.wave = bot.w || 1;
+  const enemy = spawnEnemy(bot.type, false, near?.alive ? near.root.position : null);
+  enemy.netId = bot.id;
+  netEnemies.set(bot.id, enemy);
+  if (bot.downed) enemy.netDown();
+  else if (bot.hp != null) enemy.netSetHp(bot.hp);
+}
+
+/** Lista completa del servidor (al entrar a mitad de partida o al reconectar). */
+function handleBotSync(bots) {
+  if (!state.coop) return;
+  if (!state.coopReady) { state.coopPending.push({ sync: bots }); return; }
+  const ids = new Set(bots.map(b => b.id));
+  for (const [id, enemy] of netEnemies) {
+    if (ids.has(id)) continue;
+    netEnemies.delete(id);
+    enemy.netKill(false); // murió mientras no estabas conectado
+  }
+  for (const bot of bots) {
+    const enemy = netEnemies.get(bot.id);
+    if (!enemy) handleBotSpawn(bot);
+    else if (bot.downed) enemy.netDown();
+    else enemy.netSetHp(bot.hp);
   }
 }
 
@@ -1506,7 +1569,6 @@ function coopGoDown() {
   if (state.coopDown) return;
   state.coopDown = true;
   state.coopRespawnT = state.coop === 'race' ? 3 : 8;
-  if (state.coop === 'race') state.score = Math.max(0, state.score - 100);
   state.triggerHeld = false;
   state.aimingGrenade = false;
   trajPoints.visible = false;
@@ -2124,5 +2186,5 @@ renderer.setAnimationLoop(loop);
 // Para pruebas automatizadas
 window.__game = {
   state, camera, scene, tryFire, newGame, fx, renderer,
-  spawnPickup, throwGrenade, spawnEnemy, collectPickup, selectTheme,
+  spawnPickup, throwGrenade, spawnEnemy, collectPickup, selectTheme, online, netEnemies,
 };

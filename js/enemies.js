@@ -877,6 +877,31 @@ export class Enemy {
     return false;
   }
 
+  // ------------------------------------------------ Sincronización con el servidor (enemigos compartidos)
+  /** Vida que informa el servidor (incluye el daño de los demás jugadores). */
+  netSetHp(hp) {
+    if (!this.alive || this.downed || !(hp < this.hp)) return;
+    this.hp = hp;
+    this.hpBarTimer = this.isBoss ? 9999 : 3.0;
+    this._updateHpBar();
+  }
+
+  /** Otro jugador lo derribó (zombis). */
+  netDown() {
+    if (!this.alive || this.downed || this.revived || !this.cfg.revive) return;
+    this.hp = 1;
+    this.hit(1, null, false);
+    this.justDowned = false;
+  }
+
+  /** El servidor confirmó su muerte. Devuelve true si seguía vivo en esta pantalla. */
+  netKill(headshot = false) {
+    if (!this.alive) return false;
+    this.downed = true; // así hit() lo remata sin volver a derribarlo
+    this.hit(1, null, headshot);
+    return true;
+  }
+
   _updateHpBar() {
     if (!this.hpFill) return;
     const ratio = Math.max(0, this.hp / this.maxHp);
