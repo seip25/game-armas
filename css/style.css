@@ -117,7 +117,50 @@ h2 { font-size: 13px; letter-spacing: 2px; text-transform: uppercase; color: var
   100% { transform: translateX(100%); }
 }
 .big-btn:active { transform: translateY(1px); }
+.big-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.big-btn.small-pad { margin-top: 10px; padding: 13px; font-size: 16px; }
+.sec-btn {
+  width: 100%; margin-top: 10px; padding: 12px; border: 2px solid #2e3e54; border-radius: 12px;
+  background: rgba(24, 34, 48, 0.9); color: var(--text); font-family: inherit;
+  font-weight: 700; font-size: 14px; letter-spacing: 1px; cursor: pointer;
+}
+.sec-btn:hover { border-color: var(--accent); }
+.inline-btn { width: auto; margin-top: 0; padding: 9px 14px; font-size: 12px; }
 .link-btn { display: block; margin: 14px auto 0; background: none; border: 0; color: var(--muted); font: inherit; text-decoration: underline; cursor: pointer; }
+
+.tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 14px; }
+.tab {
+  padding: 9px 10px; border-radius: 10px; border: 1px solid #2a394e;
+  background: rgba(18, 26, 36, 0.8); color: var(--muted);
+  font: inherit; font-size: 13px; font-weight: 700; cursor: pointer;
+}
+.tab.active { background: rgba(255, 90, 31, 0.2); border-color: var(--accent); color: #fff; }
+.tab.team-red.active { background: rgba(255, 45, 45, 0.25); border-color: var(--danger); }
+.tab.team-blue.active { background: rgba(56, 152, 255, 0.25); border-color: #3898ff; }
+
+.online-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.online-row input, .online-row select {
+  width: 100%; padding: 10px 11px; border-radius: 10px; border: 1px solid #2a394e;
+  background: #101722; color: var(--text); font: inherit; font-size: 14px;
+}
+#join-code { text-transform: uppercase; letter-spacing: 2px; font-weight: 700; }
+#online-msg.err { color: #ff6b6b; }
+
+.lobby-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.player-list { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; max-height: 200px; overflow-y: auto; }
+.player-list li {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 9px 12px; border-radius: 10px; background: rgba(18, 26, 36, 0.85);
+  border: 1px solid #263346; font-size: 14px;
+}
+.player-list .badge { font-size: 11px; padding: 2px 7px; border-radius: 99px; background: #263346; color: var(--muted); }
+.player-list .badge.red { background: rgba(255, 45, 45, 0.25); color: #ff7b7b; }
+.player-list .badge.blue { background: rgba(56, 152, 255, 0.25); color: #7cc0ff; }
+
+#pose-overlay {
+  position: fixed; inset: 0; width: 100%; height: 100%;
+  pointer-events: none; z-index: 2;
+}
 
 /* ---------- HUD ---------- */
 #hud {

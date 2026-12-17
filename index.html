@@ -20,38 +20,105 @@
   <section id="menu" class="panel-screen">
     <div class="menu-card">
       <h1>GAME<span>ARMAS</span></h1>
-      <p class="sub">Modo offline · contra bots</p>
+      <p class="sub">Shooter con cámara · AR y Online</p>
+
+      <div class="tabs">
+        <button type="button" class="tab active" data-tab="offline">Offline (bots)</button>
+        <button type="button" class="tab" data-tab="online">Online (personas)</button>
+      </div>
 
       <h2>Elegí tu arma</h2>
       <div id="weapon-list" class="weapon-list"></div>
 
-      <h2>Modo de cámara</h2>
-      <div id="mode-list" class="mode-list">
-        <label class="mode" id="mode-ar-label">
-          <input type="radio" name="mode" value="ar">
-          <span><b>Realidad aumentada</b><small id="ar-status">Comprobando…</small></span>
-        </label>
-        <label class="mode">
-          <input type="radio" name="mode" value="camera" checked>
-          <span><b>Cámara + giroscopio</b><small>Funciona en iPhone y Android</small></span>
-        </label>
+      <div id="panel-offline">
+        <h2>Modo de cámara</h2>
+        <div id="mode-list" class="mode-list">
+          <label class="mode" id="mode-ar-label">
+            <input type="radio" name="mode" value="ar">
+            <span><b>Realidad aumentada</b><small id="ar-status">Comprobando…</small></span>
+          </label>
+          <label class="mode">
+            <input type="radio" name="mode" value="camera" checked>
+            <span><b>Cámara + giroscopio</b><small>Funciona en iPhone y Android</small></span>
+          </label>
+        </div>
+
+        <button id="start-btn" class="big-btn">JUGAR</button>
+        <p class="hint">Necesita HTTPS y permiso de cámara. En la PC podés probarlo con el mouse.</p>
       </div>
 
-      <button id="start-btn" class="big-btn">JUGAR</button>
-      <p class="hint">Necesita HTTPS y permiso de cámara. En la PC podés probarlo con el mouse.</p>
+      <div id="panel-online" hidden>
+        <h2>Tu perfil</h2>
+        <div class="online-row">
+          <input id="online-name" type="text" maxlength="16" placeholder="Tu nombre" value="Jugador">
+          <select id="online-color" aria-label="Color de remera">
+            <option value="red">Remera Roja</option>
+            <option value="blue">Remera Azul</option>
+            <option value="green">Remera Verde</option>
+            <option value="yellow">Remera Amarilla</option>
+            <option value="dark">Remera Negra</option>
+            <option value="light">Remera Blanca</option>
+          </select>
+        </div>
+
+        <h2>Crear sala</h2>
+        <div class="online-row">
+          <select id="create-mode" aria-label="Modo online">
+            <option value="1v1">1 vs 1 (a 5)</option>
+            <option value="teams">Equipos (a 10)</option>
+            <option value="ffa">Todos vs todos (a 8)</option>
+          </select>
+          <input id="create-pass" type="text" maxlength="24" placeholder="Contraseña (opcional)">
+        </div>
+        <button id="create-room-btn" class="big-btn small-pad">CREAR SALA</button>
+
+        <h2>Unirse con código</h2>
+        <div class="online-row">
+          <input id="join-code" type="text" maxlength="6" placeholder="Código (ej. ABCD)">
+          <input id="join-pass" type="text" maxlength="24" placeholder="Contraseña">
+        </div>
+        <button id="join-room-btn" class="sec-btn">UNIRSE A SALA</button>
+        <p id="online-msg" class="hint"></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Lobby de sala online -->
+  <section id="lobby" class="panel-screen" hidden>
+    <div class="menu-card">
+      <div class="lobby-head">
+        <div>
+          <span class="sub">SALA</span>
+          <h1 id="lobby-code">----</h1>
+        </div>
+        <button id="lobby-copy" class="sec-btn inline-btn" type="button">Copiar link</button>
+      </div>
+      <p id="lobby-mode" class="sub"></p>
+
+      <div id="lobby-team-row" class="tabs" hidden>
+        <button type="button" class="tab team-red" data-team="red">Equipo Rojo</button>
+        <button type="button" class="tab team-blue" data-team="blue">Equipo Azul</button>
+      </div>
+
+      <h2>Jugadores</h2>
+      <ul id="lobby-players" class="player-list"></ul>
+
+      <button id="lobby-start" class="big-btn">EMPEZAR PARTIDA</button>
+      <button id="lobby-leave" class="link-btn" type="button">Salir de la sala</button>
     </div>
   </section>
 
   <!-- HUD: también es la raíz del DOM overlay en WebXR -->
   <div id="hud" hidden>
+    <canvas id="pose-overlay"></canvas>
     <div class="top-bar">
       <div class="hp glass">
         <div class="hp-label">VIDA <b id="hp-value">100</b></div>
         <div class="hp-bar"><div id="hp-fill"></div></div>
       </div>
       <div class="stats glass">
-        <div>OLEADA <b id="wave-value">1</b></div>
-        <div>PUNTOS <b id="score-value">0</b></div>
+        <div><span id="stat-a-label">OLEADA</span> <b id="wave-value">1</b></div>
+        <div><span id="stat-b-label">PUNTOS</span> <b id="score-value">0</b></div>
       </div>
       <button id="exit-btn" class="small-btn" aria-label="Salir">✕</button>
     </div>
@@ -91,12 +158,13 @@
 
     <div id="gameover" class="overlay" hidden>
       <div class="menu-card">
-        <h1>GAME <span>OVER</span></h1>
-        <p class="sub">Llegaste a la oleada <b id="go-wave">1</b></p>
+        <h1 id="go-title">GAME <span>OVER</span></h1>
+        <p class="sub" id="go-sub">Llegaste a la oleada <b id="go-wave">1</b></p>
         <p class="score-big"><b id="go-score">0</b> puntos</p>
         <p class="sub" id="go-detail"></p>
         <p class="sub" id="go-streak"></p>
         <button id="retry-btn" class="big-btn">JUGAR DE NUEVO</button>
+        <button id="back-lobby-btn" class="big-btn" hidden>VOLVER AL LOBBY</button>
         <button id="menu-btn" class="link-btn">Volver al menú</button>
       </div>
     </div>

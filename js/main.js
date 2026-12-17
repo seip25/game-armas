@@ -7,22 +7,35 @@ import { initAudio, sfx, vibrate } from './audio.js';
 import { setupRenderer, createEnvTexture, createShadowCatcher, createArena, glowTexture } from './gfx.js';
 import { Pickup } from './pickups.js';
 import { Grenade } from './grenades.js';
+import { PoseDetector } from './pose.js';
+import { OnlineClient } from './online.js';
 
 const $ = (id) => document.getElementById(id);
 const ui = {
   menu: $('menu'), hud: $('hud'), video: $('camera-feed'), noCamBg: $('no-camera-bg'),
   weaponList: $('weapon-list'), arStatus: $('ar-status'), arLabel: $('mode-ar-label'),
+  panelOffline: $('panel-offline'), panelOnline: $('panel-online'),
+  onlineName: $('online-name'), onlineColor: $('online-color'),
+  createMode: $('create-mode'), createPass: $('create-pass'), createRoomBtn: $('create-room-btn'),
+  joinCode: $('join-code'), joinPass: $('join-pass'), joinRoomBtn: $('join-room-btn'),
+  onlineMsg: $('online-msg'),
+  lobby: $('lobby'), lobbyCode: $('lobby-code'), lobbyCopy: $('lobby-copy'),
+  lobbyMode: $('lobby-mode'), lobbyTeamRow: $('lobby-team-row'),
+  lobbyPlayers: $('lobby-players'), lobbyStart: $('lobby-start'), lobbyLeave: $('lobby-leave'),
+  poseOverlay: $('pose-overlay'),
   start: $('start-btn'), exit: $('exit-btn'), fire: $('fire-btn'), reload: $('reload-btn'),
   grenadeBtn: $('grenade-btn'), grenadeCount: $('grenade-count'),
   hpValue: $('hp-value'), hpFill: $('hp-fill'), wave: $('wave-value'), score: $('score-value'),
+  statALabel: $('stat-a-label'), statBLabel: $('stat-b-label'),
   ammo: $('ammo-value'), mag: $('mag-value'), weaponName: $('weapon-name'), ammoPips: $('ammo-pips'),
   crosshair: $('crosshair'), gazeRing: $('gaze-ring'), hitmarker: $('hitmarker'),
   banner: $('banner'), streak: $('streak'), killfeed: $('killfeed'),
   vignette: $('damage-vignette'), dmgDir: $('dmg-dir'), healFlash: $('heal-flash'),
   indicators: $('indicators'), floaters: $('floaters'),
-  gameover: $('gameover'), goWave: $('go-wave'), goScore: $('go-score'),
+  gameover: $('gameover'), goTitle: $('go-title'), goSub: $('go-sub'),
+  goWave: $('go-wave'), goScore: $('go-score'),
   goDetail: $('go-detail'), goStreak: $('go-streak'),
-  retry: $('retry-btn'), backMenu: $('menu-btn'),
+  retry: $('retry-btn'), backLobbyBtn: $('back-lobby-btn'), backMenu: $('menu-btn'),
 };
 
 // ---------------------------------------------------------------- Escena
@@ -141,7 +154,26 @@ const state = {
   spawnQueue: 0, spawnTimer: 0, waveDelay: 0,
   floorY: null, floorPoints: [],
   scanTimer: 0,
+  onlineAlive: true,
 };
+
+const poseDetector = new PoseDetector();
+const poseCtx = ui.poseOverlay.getContext('2d');
+const online = new OnlineClient({
+  onState(room, myId) { renderLobby(room, myId); },
+  onStart(room) { startOnlinePlay(room); },
+  onDamaged(msg) { handleOnlineDamaged(msg); },
+  onKilled(msg) { handleOnlineKilled(msg); },
+  onRespawned(msg) { handleOnlineRespawned(msg); },
+  onGameOver(msg) { handleOnlineGameOver(msg); },
+  onError(message) { setOnlineMsg(message, true); },
+  onClose() {
+    if (state.mode === 'online' || !ui.lobby.hidden) {
+      exitToMenu();
+      setOnlineMsg('Se cerró la conexión con el servidor', true);
+    }
+  },
+});
 
 let weapon = null;
 const weaponRig = new THREE.Group();
@@ -158,6 +190,34 @@ function currentFloorY() {
 }
 
 // ---------------------------------------------------------------- Menú
+function setOnlineMsg(text, isErr = false) {
+  ui.onlineMsg.textContent = text || '';
+  ui.onlineMsg.classList.toggle('err', isErr);
+}
+
+function selectTab(tabName) {
+  document.querySelectorAll('#menu .tabs .tab').forEach(b => {
+    b.classList.toggle('active', b.dataset.tab === tabName);
+  });
+  ui.panelOffline.hidden = tabName !== 'offline';
+  ui.panelOnline.hidden = tabName !== 'online';
+}
+
+document.querySelectorAll('#menu .tabs .tab').forEach(btn => {
+  btn.addEventListener('click', () => selectTab(btn.dataset.tab));
+});
+
+ui.onlineName.value = localStorage.getItem('ga_name') || 'Jugador';
+ui.onlineColor.value = localStorage.getItem('ga_color') || 'red';
+ui.onlineName.addEventListener('change', () => localStorage.setItem('ga_name', ui.onlineName.value));
+ui.onlineColor.addEventListener('change', () => localStorage.setItem('ga_color', ui.onlineColor.value));
+
+const urlSala = new URLSearchParams(location.search).get('sala');
+if (urlSala) {
+  selectTab('online');
+  ui.joinCode.value = urlSala.toUpperCase();
+}
+
 const previewCanvases = {};
 for (const [id, w] of Object.entries(WEAPONS)) {
   const btn = document.createElement('button');
@@ -170,6 +230,7 @@ for (const [id, w] of Object.entries(WEAPONS)) {
   btn.addEventListener('click', () => {
     state.weaponId = id;
     ui.weaponList.querySelectorAll('.weapon').forEach(b => b.classList.toggle('selected', b.dataset.id === id));
+    if (online.room) online.updatePlayer({ weaponId: id });
   });
   ui.weaponList.append(btn);
 }
@@ -207,6 +268,262 @@ ui.start.addEventListener('click', async () => {
     ui.start.disabled = false;
   }
 });
+
+// ---------------------------------------------------------------- Salas Online
+const MODE_LABELS = { '1v1': '1 vs 1', teams: 'Equipos', ffa: 'Todos contra todos' };
+const COLOR_LABELS = { red: 'Roja', blue: 'Azul', green: 'Verde', yellow: 'Amarilla', dark: 'Negra', light: 'Blanca' };
+
+async function connectAndRun(fn) {
+  initAudio();
+  setOnlineMsg('Conectando al servidor…');
+  try {
+    await online.connect();
+    setOnlineMsg('');
+    fn();
+  } catch (err) {
+    setOnlineMsg(err.message || 'No se pudo conectar', true);
+  }
+}
+
+ui.createRoomBtn.addEventListener('click', () => {
+  connectAndRun(() => {
+    online.createRoom({
+      name: ui.onlineName.value,
+      mode: ui.createMode.value,
+      password: ui.createPass.value,
+      weaponId: state.weaponId,
+      shirtColor: ui.onlineColor.value,
+    });
+  });
+});
+
+ui.joinRoomBtn.addEventListener('click', () => {
+  const code = ui.joinCode.value.trim().toUpperCase();
+  if (!code) { setOnlineMsg('Ingresá el código de sala', true); return; }
+  connectAndRun(() => {
+    online.joinRoom({
+      roomId: code,
+      password: ui.joinPass.value,
+      name: ui.onlineName.value,
+      weaponId: state.weaponId,
+      shirtColor: ui.onlineColor.value,
+    });
+  });
+});
+
+ui.lobbyCopy.addEventListener('click', async () => {
+  if (!online.room) return;
+  const link = `${location.origin}${location.pathname}?sala=${online.room.id}`;
+  try {
+    await navigator.clipboard.writeText(link);
+    ui.lobbyCopy.textContent = '¡Copiado!';
+    setTimeout(() => { ui.lobbyCopy.textContent = 'Copiar link'; }, 1600);
+  } catch {
+    prompt('Copiá este link:', link);
+  }
+});
+
+ui.lobbyTeamRow.querySelectorAll('.tab').forEach(btn => {
+  btn.addEventListener('click', () => online.updatePlayer({ team: btn.dataset.team }));
+});
+
+ui.lobbyStart.addEventListener('click', () => online.startGame());
+ui.lobbyLeave.addEventListener('click', () => {
+  online.disconnect();
+  ui.lobby.hidden = true;
+  ui.menu.hidden = false;
+});
+ui.backLobbyBtn.addEventListener('click', () => online.backToLobby());
+
+function renderLobby(room, myId) {
+  if (!room) return;
+  if (state.mode === 'online' && room.status === 'playing') {
+    updateOnlineStats(room, myId);
+    return;
+  }
+  if (state.mode === 'online' && room.status === 'lobby') {
+    // Volvió al lobby desde fin de partida
+    ui.hud.hidden = true;
+    ui.gameover.hidden = true;
+    state.running = false;
+    state.phase = 'idle';
+    if (cameraStream) { cameraStream.getTracks().forEach(t => t.stop()); cameraStream = null; }
+    ui.video.classList.remove('on');
+    arena.visible = true;
+    scene.fog = arena.userData.fog;
+    showcaseGroup.visible = true;
+    look.stop();
+  }
+
+  ui.menu.hidden = true;
+  ui.lobby.hidden = false;
+  ui.lobbyCode.textContent = room.id;
+  ui.lobbyMode.textContent = `${MODE_LABELS[room.mode] || room.mode} · Meta ${room.scoreLimit} bajas${room.hasPassword ? ' · Con clave' : ''}`;
+  ui.lobbyTeamRow.hidden = room.mode !== 'teams';
+
+  const me = room.players.find(p => p.id === myId);
+  if (me && room.mode === 'teams') {
+    ui.lobbyTeamRow.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.team === me.team));
+  }
+
+  ui.lobbyPlayers.innerHTML = '';
+  for (const p of room.players) {
+    const li = document.createElement('li');
+    const teamTag = p.team ? `<span class="badge ${p.team}">${p.team === 'red' ? 'Rojo' : 'Azul'}</span>` : '';
+    const hostTag = p.id === room.hostId ? '<span class="badge">Anfitrión</span>' : '';
+    const wName = WEAPONS[p.weaponId]?.name || p.weaponId;
+    const cName = COLOR_LABELS[p.shirtColor] || p.shirtColor;
+    li.innerHTML = `<span><b>${p.name}</b> <small>(${wName} · ${cName})</small></span><span>${teamTag} ${hostTag}</span>`;
+    ui.lobbyPlayers.append(li);
+  }
+
+  const isHost = room.hostId === myId;
+  ui.lobbyStart.hidden = !isHost;
+  ui.lobbyStart.disabled = room.players.length < 2;
+}
+
+async function startOnlinePlay(room) {
+  await requestOrientationPermission();
+  const noCam = new URLSearchParams(location.search).has('nocam');
+  let camOk = false;
+  if (!noCam) {
+    try {
+      cameraStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      });
+      ui.video.srcObject = cameraStream;
+      await ui.video.play();
+      ui.video.classList.add('on');
+      camOk = true;
+    } catch (e) {
+      console.warn('Sin cámara en modo online', e);
+    }
+  }
+
+  ui.noCamBg.hidden = true;
+  arena.visible = false;
+  scene.fog = null;
+  shadowCatcher.visible = false;
+  showcaseGroup.visible = false;
+  clearEntities();
+
+  resetProjection();
+  camera.position.set(0, 1.6, 0);
+  camera.quaternion.identity();
+  look.yaw = 0; look.pitch = 0; look.yawOffset = 0;
+  look.start();
+  document.body.classList.remove('xr');
+
+  ui.lobby.hidden = true;
+  ui.menu.hidden = true;
+  ui.gameover.hidden = true;
+  ui.hud.hidden = false;
+  ui.grenadeBtn.hidden = true;
+
+  state.mode = 'online';
+  state.running = true;
+  state.phase = 'play';
+  state.onlineAlive = true;
+  state.hp = 100;
+  state.shots = 0;
+  state.hits = 0;
+  state.kills = 0;
+  state.cooldown = 0;
+  state.reloading = 0;
+  state.triggerHeld = false;
+
+  equipWeapon(state.weaponId);
+  updateOnlineStats(room, online.playerId);
+  updateHUD();
+
+  if (camOk) {
+    showBanner('Cargando detector de personas…', 'Apuntá con la cámara a tus rivales', 0);
+    const ok = await poseDetector.init();
+    if (ok) showBanner('¡A jugar!', 'Tiro a la cabeza hace más daño', 2000);
+    else showBanner('Sin detector de personas', poseDetector.error || 'Probá recargar la página', 3500);
+  } else {
+    showBanner('Modo online sin cámara', 'Necesitás cámara trasera para detectar personas', 3500);
+  }
+}
+
+function updateOnlineStats(room, myId) {
+  if (!room) return;
+  if (room.mode === 'teams') {
+    ui.statALabel.textContent = 'ROJO';
+    ui.statBLabel.textContent = 'AZUL';
+    ui.wave.textContent = room.teamScores?.red ?? 0;
+    ui.score.textContent = room.teamScores?.blue ?? 0;
+  } else {
+    const me = room.players.find(p => p.id === myId);
+    ui.statALabel.textContent = 'BAJAS';
+    ui.statBLabel.textContent = 'META';
+    ui.wave.textContent = me?.kills ?? 0;
+    ui.score.textContent = room.scoreLimit ?? 5;
+  }
+}
+
+function handleOnlineDamaged(msg) {
+  if (state.mode !== 'online') return;
+  if (msg.victimId === online.playerId) {
+    state.hp = msg.hp;
+    sfx.hurt();
+    vibrate(120);
+    restartAnim(ui.vignette, 'hit', 60);
+    updateHUD();
+  } else if (msg.attackerId === online.playerId) {
+    const head = msg.zone === 'head';
+    head ? sfx.headshot() : sfx.hit();
+    ui.hitmarker.classList.toggle('head', head);
+    restartAnim(ui.hitmarker, 'show');
+    flashText(window.innerWidth / 2, window.innerHeight * 0.44, (head ? '¡CABEZA! ' : '') + msg.dmg, head ? 'head' : '');
+  }
+}
+
+function handleOnlineKilled(msg) {
+  if (state.mode !== 'online') return;
+  const head = msg.zone === 'head';
+  addKillFeed(`${msg.killerName} → ${msg.victimName} (${head ? 'CABEZA' : 'CUERPO'})`, head);
+  updateOnlineStats(msg.room, online.playerId);
+  if (msg.killerId === online.playerId) {
+    sfx.kill();
+    vibrate([20, 30, 40]);
+  }
+  if (msg.victimId === online.playerId) {
+    state.onlineAlive = false;
+    state.hp = 0;
+    updateHUD();
+    showBanner('ELIMINADO', 'Reaparecés en 4 segundos…', 3800);
+  }
+}
+
+function handleOnlineRespawned(msg) {
+  if (state.mode !== 'online') return;
+  if (msg.playerId === online.playerId) {
+    state.onlineAlive = true;
+    state.hp = 100;
+    updateHUD();
+    showBanner('¡DE VUELTA!', '', 1200);
+  }
+}
+
+function handleOnlineGameOver(msg) {
+  if (state.mode !== 'online') return;
+  state.phase = 'over';
+  state.triggerHeld = false;
+  const me = msg.room?.players?.find(p => p.id === online.playerId);
+  const isHost = msg.room?.hostId === online.playerId;
+
+  ui.goTitle.innerHTML = 'FIN DE <span>PARTIDA</span>';
+  ui.goSub.innerHTML = `Ganador: <b>${msg.winner}</b>`;
+  ui.goScore.textContent = me?.kills ?? 0;
+  ui.goDetail.textContent = `${me?.kills ?? 0} bajas · ${me?.deaths ?? 0} muertes`;
+  ui.goStreak.textContent = isHost ? '' : 'Esperando al anfitrión…';
+  ui.retry.hidden = true;
+  ui.backLobbyBtn.hidden = !isHost;
+  ui.gameover.hidden = false;
+  showBanner('', '', 0);
+}
 
 // ---------------------------------------------------------------- Modo cámara + giroscopio
 async function startCameraMode() {
@@ -704,6 +1021,7 @@ function throwGrenade() {
 // ---------------------------------------------------------------- Disparo
 function tryFire() {
   if (state.phase !== 'play' || !weapon) return;
+  if (state.mode === 'online' && !state.onlineAlive) return;
   if (state.reloading > 0 || state.cooldown > 0) return;
   const w = weapon.stats;
   if (state.ammo <= 0) { sfx.empty(); startReload(); return; }
@@ -718,57 +1036,67 @@ function tryFire() {
   const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
   const up = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1);
   const muzzlePos = weapon.muzzle.getWorldPosition(new THREE.Vector3());
-  const targets = hitTargets(true);
-  const results = new Map();
-  const floorY = currentFloorY();
 
-  for (let i = 0; i < w.pellets; i++) {
-    const dir = camDir.clone()
-      .addScaledVector(right, (Math.random() * 2 - 1) * w.spread)
-      .addScaledVector(up, (Math.random() * 2 - 1) * w.spread)
-      .normalize();
-    raycaster.set(camPos, dir);
-    raycaster.far = 60;
-    const hit = raycaster.intersectObjects(targets, false)[0];
-    if (hit) {
-      const { enemy, part, pickup } = hit.object.userData;
-      if (pickup && pickup.alive && pickup.kind === 'grenade') {
-        const boomPos = pickup.root.position.clone();
-        pickup.dispose();
-        fx.tracer(muzzlePos, hit.point);
-        explodeAt(boomPos);
-        break;
-      }
-      if (enemy) {
-        const dmg = w.damage[part];
-        const r = results.get(enemy) || { dmg: 0, head: false, point: hit.point, dir };
-        r.dmg += dmg;
-        r.head = r.head || part === 'head';
-        results.set(enemy, r);
-        fx.tracer(muzzlePos, hit.point);
-        fx.impact(hit.point, part === 'head' ? 0xff4040 : 0xffd080);
-      }
-    } else {
-      fx.tracer(muzzlePos, tmpV.copy(camPos).addScaledVector(dir, 25));
-      if (dir.y < -0.01) {
-        const t = (floorY - camPos.y) / dir.y;
-        if (t > 0.5 && t < 40) {
-          fx.groundImpact(tmpV2.copy(camPos).addScaledVector(dir, t));
+  if (state.mode === 'online') {
+    fx.tracer(muzzlePos, tmpV.copy(camPos).addScaledVector(camDir, 18));
+    const hit = poseDetector.checkCrosshair(ui.video);
+    if (hit.hit) {
+      state.hits++;
+      online.sendHit(hit.zone, weapon.id, hit.color);
+    }
+  } else {
+    const targets = hitTargets(true);
+    const results = new Map();
+    const floorY = currentFloorY();
+
+    for (let i = 0; i < w.pellets; i++) {
+      const dir = camDir.clone()
+        .addScaledVector(right, (Math.random() * 2 - 1) * w.spread)
+        .addScaledVector(up, (Math.random() * 2 - 1) * w.spread)
+        .normalize();
+      raycaster.set(camPos, dir);
+      raycaster.far = 60;
+      const hit = raycaster.intersectObjects(targets, false)[0];
+      if (hit) {
+        const { enemy, part, pickup } = hit.object.userData;
+        if (pickup && pickup.alive && pickup.kind === 'grenade') {
+          const boomPos = pickup.root.position.clone();
+          pickup.dispose();
+          fx.tracer(muzzlePos, hit.point);
+          explodeAt(boomPos);
+          break;
+        }
+        if (enemy) {
+          const dmg = w.damage[part];
+          const r = results.get(enemy) || { dmg: 0, head: false, point: hit.point, dir };
+          r.dmg += dmg;
+          r.head = r.head || part === 'head';
+          results.set(enemy, r);
+          fx.tracer(muzzlePos, hit.point);
+          fx.impact(hit.point, part === 'head' ? 0xff4040 : 0xffd080);
+        }
+      } else {
+        fx.tracer(muzzlePos, tmpV.copy(camPos).addScaledVector(dir, 25));
+        if (dir.y < -0.01) {
+          const t = (floorY - camPos.y) / dir.y;
+          if (t > 0.5 && t < 40) {
+            fx.groundImpact(tmpV2.copy(camPos).addScaledVector(dir, t));
+          }
         }
       }
     }
-  }
 
-  let anyHead = false;
-  for (const [enemy, r] of results) {
-    if (!enemy.alive) continue;
-    registerHit(enemy, r.dmg, r.head, r.point, r.dir, false);
-    anyHead = anyHead || r.head;
-  }
-  if (results.size) {
-    anyHead ? sfx.headshot() : sfx.hit();
-    ui.hitmarker.classList.toggle('head', anyHead);
-    restartAnim(ui.hitmarker, 'show');
+    let anyHead = false;
+    for (const [enemy, r] of results) {
+      if (!enemy.alive) continue;
+      registerHit(enemy, r.dmg, r.head, r.point, r.dir, false);
+      anyHead = anyHead || r.head;
+    }
+    if (results.size) {
+      anyHead ? sfx.headshot() : sfx.hit();
+      ui.hitmarker.classList.toggle('head', anyHead);
+      restartAnim(ui.hitmarker, 'show');
+    }
   }
 
   sfx[w.sound]();
@@ -865,10 +1193,13 @@ function gameOver() {
   trajRing.visible = false;
   for (const e of state.enemies) { e.laser.visible = false; e.laserGlow.visible = false; }
   const acc = state.shots ? Math.round((state.hits / state.shots) * 100) : 0;
-  ui.goWave.textContent = state.wave;
+  ui.goTitle.innerHTML = 'GAME <span>OVER</span>';
+  ui.goSub.innerHTML = `Llegaste a la oleada <b id="go-wave">${state.wave}</b>`;
   ui.goScore.textContent = state.score;
   ui.goDetail.textContent = `${state.kills} bots eliminados · ${state.headshots} a la cabeza · ${acc}% de precisión`;
   ui.goStreak.textContent = state.bestStreak >= 2 ? `Mejor racha: ${state.bestStreak} seguidos` : '';
+  ui.retry.hidden = false;
+  ui.backLobbyBtn.hidden = true;
   ui.gameover.hidden = false;
   showBanner('', '', 0);
   vibrate([200, 100, 200]);
@@ -881,8 +1212,8 @@ function updateHUD() {
   ui.hpFill.classList.toggle('low', state.hp <= 30);
   document.body.classList.toggle('low-hp', state.running && state.phase === 'play' && state.hp > 0 && state.hp <= 30);
 
-  ui.wave.textContent = Math.max(1, state.wave);
-  ui.score.textContent = state.score;
+  ui.wave.textContent = state.mode === 'online' ? ui.wave.textContent : Math.max(1, state.wave);
+  ui.score.textContent = state.mode === 'online' ? ui.score.textContent : state.score;
   ui.ammo.textContent = state.reloading > 0 ? '…' : state.ammo;
   ui.ammo.parentElement.parentElement.classList.toggle('empty', state.ammo === 0);
 
@@ -991,7 +1322,7 @@ ui.backMenu.addEventListener('click', () => exitToMenu());
 let downAt = 0;
 renderer.domElement.addEventListener('pointerdown', () => { downAt = performance.now(); });
 renderer.domElement.addEventListener('pointerup', () => {
-  if (state.mode !== 'camera') return;
+  if (state.mode !== 'camera' && state.mode !== 'online') return;
   if (look.moved < 8 && performance.now() - downAt < 350) tryFire();
 });
 
@@ -1010,11 +1341,19 @@ function exitToMenu() {
   state.running = false;
   state.phase = 'idle';
   state.triggerHeld = false;
+  if (state.mode === 'online' || online.ws) online.disconnect();
+  state.mode = 'camera';
   clearEntities();
   if (xrSession) { const s = xrSession; xrSession = null; s.end().catch(() => {}); }
   if (cameraStream) { cameraStream.getTracks().forEach(t => t.stop()); cameraStream = null; }
   ui.video.classList.remove('on');
   ui.noCamBg.hidden = true;
+  ui.grenadeBtn.hidden = false;
+  ui.retry.hidden = false;
+  ui.backLobbyBtn.hidden = true;
+  ui.statALabel.textContent = 'OLEADA';
+  ui.statBLabel.textContent = 'PUNTOS';
+  poseCtx.clearRect(0, 0, ui.poseOverlay.width, ui.poseOverlay.height);
   arena.visible = true;
   scene.fog = arena.userData.fog;
   shadowCatcher.visible = false;
@@ -1022,6 +1361,7 @@ function exitToMenu() {
   look.stop();
   showBanner('', '', 0);
   ui.gameover.hidden = true;
+  ui.lobby.hidden = true;
   ui.hud.hidden = true;
   ui.menu.hidden = false;
   document.body.classList.remove('xr');
@@ -1090,7 +1430,6 @@ function loop(time, frame) {
         }
       }
     } else if (state.phase === 'play') {
-      updateWaves(dt);
       if (state.cooldown > 0) state.cooldown -= dt;
       if (state.reloading > 0) {
         state.reloading -= dt;
@@ -1098,64 +1437,76 @@ function loop(time, frame) {
       }
       if (state.triggerHeld && weapon?.stats.auto) tryFire();
 
-      // Racha
-      if (state.streakTimer > 0) {
-        state.streakTimer -= dt;
-        if (state.streakTimer <= 0) { state.streak = 0; state.mult = 1; }
-      }
+      if (state.mode === 'online') {
+        poseDetector.update(ui.video, time);
+        if (ui.poseOverlay.width !== window.innerWidth || ui.poseOverlay.height !== window.innerHeight) {
+          ui.poseOverlay.width = window.innerWidth;
+          ui.poseOverlay.height = window.innerHeight;
+        }
+        poseDetector.drawOverlay(poseCtx, ui.video, ui.poseOverlay.width, ui.poseOverlay.height);
+        ui.crosshair.classList.toggle('on-target', poseDetector.checkCrosshair(ui.video).hit);
+      } else {
+        updateWaves(dt);
 
-      // Latido con vida baja
-      if (state.hp > 0 && state.hp <= 30) {
-        heartbeatTimer -= dt;
-        if (heartbeatTimer <= 0) { sfx.heartbeat(); heartbeatTimer = 0.9; }
-      }
+        // Racha
+        if (state.streakTimer > 0) {
+          state.streakTimer -= dt;
+          if (state.streakTimer <= 0) { state.streak = 0; state.mult = 1; }
+        }
 
-      // Mira sobre enemigo o pickup (mirar para agarrar)
-      onTargetCheck += dt;
-      gazeAccDt += dt;
-      if (onTargetCheck > 0.08) {
-        const stepDt = gazeAccDt;
-        onTargetCheck = 0;
-        gazeAccDt = 0;
-        camera.getWorldDirection(camDir);
-        raycaster.set(camPos, camDir);
-        raycaster.far = 60;
-        ui.crosshair.classList.toggle('on-target', raycaster.intersectObjects(hitTargets(false), false).length > 0);
+        // Latido con vida baja
+        if (state.hp > 0 && state.hp <= 30) {
+          heartbeatTimer -= dt;
+          if (heartbeatTimer <= 0) { sfx.heartbeat(); heartbeatTimer = 0.9; }
+        }
 
-        const pickupMeshes = state.pickups.filter(p => p.alive).map(p => p.hitMesh);
-        const pHit = pickupMeshes.length ? raycaster.intersectObjects(pickupMeshes, false)[0] : null;
-        if (pHit && pHit.object.userData.pickup) {
-          const target = pHit.object.userData.pickup;
-          if (state.gaze.target === target) {
-            state.gaze.t += stepDt;
+        // Mira sobre enemigo o pickup (mirar para agarrar)
+        onTargetCheck += dt;
+        gazeAccDt += dt;
+        if (onTargetCheck > 0.08) {
+          const stepDt = gazeAccDt;
+          onTargetCheck = 0;
+          gazeAccDt = 0;
+          camera.getWorldDirection(camDir);
+          raycaster.set(camPos, camDir);
+          raycaster.far = 60;
+          ui.crosshair.classList.toggle('on-target', raycaster.intersectObjects(hitTargets(false), false).length > 0);
+
+          const pickupMeshes = state.pickups.filter(p => p.alive).map(p => p.hitMesh);
+          const pHit = pickupMeshes.length ? raycaster.intersectObjects(pickupMeshes, false)[0] : null;
+          if (pHit && pHit.object.userData.pickup) {
+            const target = pHit.object.userData.pickup;
+            if (state.gaze.target === target) {
+              state.gaze.t += stepDt;
+            } else {
+              state.gaze.target = target;
+              state.gaze.t = stepDt;
+            }
+            const prog = Math.min(1, state.gaze.t / 0.6);
+            ui.gazeRing.style.setProperty('--p', prog.toFixed(3));
+            ui.gazeRing.classList.add('show');
+            if (state.gaze.t >= 0.6) {
+              collectPickup(target);
+              state.gaze = { target: null, t: 0 };
+              ui.gazeRing.classList.remove('show');
+            }
           } else {
-            state.gaze.target = target;
-            state.gaze.t = stepDt;
-          }
-          const prog = Math.min(1, state.gaze.t / 0.6);
-          ui.gazeRing.style.setProperty('--p', prog.toFixed(3));
-          ui.gazeRing.classList.add('show');
-          if (state.gaze.t >= 0.6) {
-            collectPickup(target);
             state.gaze = { target: null, t: 0 };
             ui.gazeRing.classList.remove('show');
           }
-        } else {
-          state.gaze = { target: null, t: 0 };
-          ui.gazeRing.classList.remove('show');
         }
-      }
 
-      // En AR se agarran pickups al caminar encima
-      if (state.mode === 'ar') {
-        for (const p of state.pickups) {
-          if (p.alive && Math.hypot(p.root.position.x - camPos.x, p.root.position.z - camPos.z) < 0.8) {
-            collectPickup(p);
+        // En AR se agarran pickups al caminar encima
+        if (state.mode === 'ar') {
+          for (const p of state.pickups) {
+            if (p.alive && Math.hypot(p.root.position.x - camPos.x, p.root.position.z - camPos.z) < 0.8) {
+              collectPickup(p);
+            }
           }
         }
-      }
 
-      updateGrenadeTrajectory();
+        updateGrenadeTrajectory();
+      }
     }
 
     for (const e of state.enemies) {
