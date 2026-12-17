@@ -6,7 +6,9 @@ Hecho con HTML, CSS, JavaScript y [three.js](https://threejs.org) (incluido en `
 
 ## Cómo se juega
 
-- Elegí arma: **pistola** (precisa), **rifle** (automático) o **escopeta** (perdigones, corta distancia).
+- Elegí **arma principal** y **secundaria**, y cambiá entre las dos con el botón **⇄** (tecla **Q**). Cada una guarda sus balas.
+  - Principales: **rifle** (automático), **escopeta** (perdigones), **francotirador** (mira con zoom con el botón de mira o la tecla **E**; atraviesa 2 enemigos) y **subfusil** (muy rápido).
+  - Secundarias: **pistola** (precisa), **revólver** (mucho daño, 6 balas) y **doble pistola** (una en cada mano, dispara alternando).
 - Tenés **100 de vida**. Cuando baja de 30 escuchás el latido y la pantalla se desatura.
 - Disparo al cuerpo o a la cabeza: la cabeza hace mucho más daño (la pistola mata de un tiro a la cabeza).
 - **Enemigos por tema** (se elige antes de jugar):
@@ -20,7 +22,8 @@ Hecho con HTML, CSS, JavaScript y [three.js](https://threejs.org) (incluido en `
   - Los bots sueltan granadas o botiquines al morir, y desde la oleada 2 aparece una granada al inicio de la ola.
   - **Mirá un ítem durante 0,6 s** para agarrarlo a distancia (en AR también podés caminar encima).
   - **Disparale a una granada del piso** para hacerla explotar en el lugar.
-  - Mantené el botón de granada (o la tecla **G**) para apuntar con la trayectoria y soltá para lanzar.
+  - **4 tipos de granada**: **explosiva**, **cegadora** (aturde a los enemigos; si la mirás, también te encandila), **hielo** (los congela y después quedan lentos; congelados reciben 50 % más de daño) e **incendiaria** (deja fuego en el piso unos segundos). Los círculos sobre el botón eligen el tipo (teclas **1** a **4**).
+  - Para tirarla: **arrastrá el ícono de la granada hasta donde la querés tirar** y soltá (cae justo ahí; soltarla sobre el botón cancela). También podés mantener el botón y soltar para tirarla hacia adelante. Usa su propio dedo, así podés seguir disparando con el otro.
 - **Rachas**: eliminá bots seguidos (menos de 3 s entre bajas) para multiplicar puntos (**DOBLE**, **TRIPLE**, **¡IMPARABLE!**).
 - Antes de disparar, el bot te apunta con un **láser rojo**. Matalo o esquivalo.
 - Las flechas rojas en el borde marcan bots fuera de la vista; parpadean en amarillo cuando te están apuntando.
@@ -52,6 +55,7 @@ js/particles.js   Sistema de partículas GPU (chispas y humo)
 js/weapons.js     Estadísticas y modelos 3D detallados de las armas
 js/enemies.js     Enemigos: temas, modelos (robot, zombi, vampiro, murciélago, araña) y habilidades
 js/online.js      Cliente WebSocket (salas, reconexión, modos contra bots)
+js/spectate.js    Transmisión en vivo para espectadores (WebRTC)
 js/pose.js        Detección de personas (MediaPipe Pose) para el online
 server/index.js   Servidor WebSocket en Bun
 js/pickups.js     Granadas y botiquines en el piso
@@ -68,11 +72,16 @@ Salas con código, contraseña opcional y link para compartir (WhatsApp). Servid
 
 | Modo | Cómo funciona |
 | --- | --- |
-| 1 vs 1 / Equipos / Todos contra todos | Contra personas reales: MediaPipe Pose detecta cuerpo y cabeza en la cámara. |
+| 1 vs 1 / Equipos / Todos contra todos | Contra personas reales: MediaPipe Pose detecta cuerpo y cabeza en la cámara. Marcador de bajas y muertes en pantalla. |
+| **Eliminación** (a 3 rondas) | Nadie reaparece: gana la ronda el último en pie. Los eliminados miran la ronda como **espectadores**, con la cámara en vivo de un jugador vivo (◀ ▶ para cambiar). |
 | **Carrera** (1, 2 o 3 min) | Todos pelean contra los mismos enemigos; la baja es de quien lo remata primero y gana quien sume más puntos. A mitad de tiempo aparece un jefe. Caer resta 100 y volvés en 3 s. |
 | **Horda cooperativa** (30, 50, 100 o 150) | Entre todos eliminan la misma horda. Aparecen jefes a mitad de camino. Si caen todos a la vez, gana la horda. |
 
 En los modos contra bots los enemigos son **compartidos**: el servidor decide cuáles aparecen, cuánta vida tienen y quién los mató, y cada celular los dibuja en su propio espacio (no coinciden en el lugar físico). Si otro jugador le pega a un enemigo, ves bajar su vida; si lo mata, desaparece también en tu pantalla. Con más jugadores aparecen más enemigos a la vez. Se puede entrar a mitad de partida.
+
+**Granadas contra personas**: la granada se tira igual que contra bots; si al explotar el detector ve a un rival cerca de la explosión, el servidor le aplica el efecto: explosiva 55 de daño, incendiaria 35, hielo 15 y no puede disparar por 2,5 s, cegadora pantalla blanca 3,5 s.
+
+**Espectador**: el video va directo de celular a celular con WebRTC; el servidor solo reenvía los mensajes para conectarse. Sin servidor TURN funciona en la misma red Wi-Fi; entre redes móviles distintas puede no conectar.
 
 La tabla de enemigos del servidor (`BOT_TYPES` y `BOT_THEMES` en `server/index.js`) tiene que coincidir con `ENEMY_TYPES` y `THEMES` de `js/enemies.js`.
 

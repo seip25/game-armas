@@ -5,7 +5,7 @@ import { sfx } from './audio.js';
 
 /** Granada lanzada con física de rebote y temporizador de explosión. */
 export class Grenade {
-  constructor(scene, pos, vel, floorY = 0, fuse = 1.6, onExplode = null) {
+  constructor(scene, pos, vel, floorY = 0, fuse = 1.6, onExplode = null, ledColor = '255,60,40') {
     this.scene = scene;
     this.vel = vel.clone();
     this.floorY = floorY;
@@ -24,7 +24,7 @@ export class Grenade {
 
     // Sin PointLight propia: agregar/quitar luces recompila todos los shaders (micro corte).
     this.led = new THREE.Sprite(new THREE.SpriteMaterial({
-      map: glowTexture('255,60,40'),
+      map: glowTexture(ledColor),
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       transparent: true,

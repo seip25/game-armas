@@ -673,6 +673,10 @@ export class Enemy {
     this.scale = cfg.scale;
     this.stopDist = this.melee ? (opts.meleeDist ?? 1.5) * (cfg.fly ? 0.8 : 1) + (cfg.heavy ? 0.3 : 0) : (opts.stopDist ?? 3);
     this.speed = (opts.speed ?? 0.7) * cfg.speedMult;
+    this.baseSpeed = this.speed;
+    this.stunT = 0;   // granada cegadora: tambalea y no ataca
+    this.frozenT = 0; // granada de hielo: quieto
+    this.slowT = 0;   // después del hielo: lento
     this.damage = Math.round((opts.damage ?? 10) * cfg.dmgMult);
     this.aimTime = (opts.aimTime ?? 1.3) * cfg.aimMult;
     this.windupTime = 0.65 * cfg.aimMult;
@@ -877,6 +881,55 @@ export class Enemy {
     return false;
   }
 
+  // ------------------------------------------------ Efectos de granadas
+  _canBeAffected() {
+    return this.alive && !this.showcase && this.state !== 'downed' && this.state !== 'rising';
+  }
+
+  /** Granada cegadora. Los jefes se recuperan en la mitad del tiempo. */
+  stun(t) {
+    if (!this._canBeAffected()) return;
+    this.stunT = Math.max(this.stunT, t * (this.isBoss ? 0.5 : 1));
+    this.hideTelegraph();
+  }
+
+  /** Granada de hielo: quieto un rato y después lento. */
+  freeze(t) {
+    if (!this._canBeAffected()) return;
+    const tt = t * (this.isBoss ? 0.5 : 1);
+    this.frozenT = Math.max(this.frozenT, tt);
+    this.slowT = Math.max(this.slowT, tt + 2.5);
+    this.hideTelegraph();
+  }
+
+  get frozen() { return this.frozenT > 0; }
+
+  /** Devuelve true si el efecto lo tiene ocupado este cuadro (no se mueve ni ataca). */
+  _updateStatus(dt, now) {
+    if (this.slowT > 0) this.slowT -= dt;
+    this.speed = this.baseSpeed * (this.slowT > 0 && this.frozenT <= 0 ? 0.45 : 1);
+    if (this.frozenT <= 0 && this.stunT <= 0) return false;
+    const st = this.state;
+    if (st === 'spawn' || st === 'downed' || st === 'rising' || st === 'blinkOut' || st === 'blinkIn' || st === 'leap') return false;
+    this.hideTelegraph();
+    if (this.frozenT > 0) {
+      this.frozenT -= dt;
+      this.mainMat.emissive.setHex(0x7fd8ff);
+      this.mainMat.emissiveIntensity = 0.6;
+      if (this.frozenT <= 0) this.setState('cooldown', 0.4);
+    } else {
+      this.stunT -= dt;
+      this.body.rotation.z = Math.sin(now * 9 + this.walkPhase) * 0.16;
+      this.eyeMat.emissiveIntensity = Math.sin(now * 22) > 0 ? 0.3 : 2.4;
+      if (this.stunT <= 0) {
+        this.body.rotation.z = 0;
+        this.eyeMat.emissiveIntensity = 2.4;
+        this.setState('cooldown', 0.4);
+      }
+    }
+    return true;
+  }
+
   // ------------------------------------------------ Sincronización con el servidor (enemigos compartidos)
   /** Vida que informa el servidor (incluye el daño de los demás jugadores). */
   netSetHp(hp) {
@@ -1044,6 +1097,8 @@ export class Enemy {
         this.hpGroup.quaternion.copy(ctx.camera.quaternion);
       }
     }
+
+    if (this._updateStatus(dt, now)) return;
 
     // Vuelo (murciélagos)
     if (cfg.fly && this.state !== 'spawn') {

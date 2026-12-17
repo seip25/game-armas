@@ -1,4 +1,4 @@
-const CACHE_NAME = 'game-armas-v4';
+const CACHE_NAME = 'game-armas-v5';
 const ASSETS = [
   './',
   './index.html',
@@ -16,6 +16,7 @@ const ASSETS = [
   './js/look.js',
   './js/pose.js',
   './js/online.js',
+  './js/spectate.js',
   './vendor/three.module.js',
   './vendor/three.core.js',
   './icons/icon-192.png',

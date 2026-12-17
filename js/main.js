@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { WEAPONS, buildWeaponModel, renderWeaponPreviews } from './weapons.js';
+import { WEAPONS, PRIMARY_IDS, SECONDARY_IDS, buildWeaponModel, renderWeaponPreviews } from './weapons.js';
 import { Enemy, ENEMY_TYPES, THEMES, pickEnemyType, pickBossType } from './enemies.js';
 import { FX } from './fx.js';
 import { LookController, requestOrientationPermission } from './look.js';
@@ -9,6 +9,7 @@ import { Pickup } from './pickups.js';
 import { Grenade } from './grenades.js';
 import { PoseDetector } from './pose.js';
 import { OnlineClient } from './online.js';
+import { StreamHub } from './spectate.js';
 
 const $ = (id) => document.getElementById(id);
 const ui = {
@@ -40,6 +41,10 @@ const ui = {
   createBotsRow: $('create-bots-row'), createExtra: $('create-extra'), createBotsHint: $('create-bots-hint'),
   lobbySettings: $('lobby-settings'), lobbyTheme: $('lobby-theme'), lobbyExtra: $('lobby-extra'),
   coopBoard: $('coop-board'), goRank: $('go-rank'),
+  swap: $('swap-btn'), swapName: $('swap-name'), scopeBtn: $('scope-btn'), scopeOverlay: $('scope-overlay'),
+  grenadeTypes: $('grenade-types'), grenadeGhost: $('grenade-ghost'), blind: $('blind'), frost: $('frost'),
+  spectate: $('spectate'), specVideo: $('spec-video'), specName: $('spec-name'), specStatus: $('spec-status'),
+  specPrev: $('spec-prev'), specNext: $('spec-next'),
 };
 
 // ---------------------------------------------------------------- Escena
@@ -146,7 +151,11 @@ scene.add(trajRing);
 // ---------------------------------------------------------------- Estado
 const state = {
   mode: 'camera',
-  weaponId: 'pistola',
+  weaponId: 'rifle',       // arma en la mano
+  primaryId: WEAPONS[localStorage.getItem('ga_primary')]?.slot === 'primary' ? localStorage.getItem('ga_primary') : 'rifle',
+  secondaryId: WEAPONS[localStorage.getItem('ga_secondary')]?.slot === 'secondary' ? localStorage.getItem('ga_secondary') : 'pistola',
+  ammoBy: {},             // balas que quedaron en cada arma al cambiar
+  scoped: false,
   running: false,
   phase: 'idle',          // idle | scan | play | over
   hp: 100, score: 0, wave: 0, kills: 0, headshots: 0, shots: 0, hits: 0,
@@ -154,7 +163,12 @@ const state = {
   enemies: [],
   pickups: [],
   grenadesLive: [],
-  grenades: 1,
+  gInv: { frag: 1, flash: 1, ice: 1, fire: 1 }, // granadas por tipo
+  gType: 'frag',
+  grenadeTarget: null,    // punto del piso al arrastrar la granada
+  fireZones: [],          // fuego de granadas incendiarias
+  blindT: 0, blindMax: 1, // encandilado por una cegadora
+  pvpFrozenT: 0,          // congelado por una granada de hielo de un rival (online)
   aimingGrenade: false,
   streak: 0, streakTimer: 0, bestStreak: 0, mult: 1,
   gaze: { target: null, t: 0 },
@@ -209,6 +223,10 @@ const online = new OnlineClient({
   onBotHp(msg) { netEnemies.get(msg.id)?.netSetHp(msg.hp); },
   onBotDown(msg) { if (msg.by !== online.playerId) netEnemies.get(msg.id)?.netDown(); },
   onBotSync(bots) { handleBotSync(bots); },
+  onRoundOver(msg) { handleRoundOver(msg); },
+  onRoundStart(msg) { handleRoundStart(msg); },
+  onStatus(msg) { handleStatus(msg); },
+  onRtc(from, data) { streamHub.handle(from, data); },
   onError(message) { setOnlineMsg(message, true); },
   onClose(reason) {
     if (state.mode === 'online' || !ui.lobby.hidden) {
@@ -262,21 +280,35 @@ if (urlSala) {
 }
 
 const previewCanvases = {};
-for (const [id, w] of Object.entries(WEAPONS)) {
-  const btn = document.createElement('button');
-  btn.className = 'weapon' + (id === state.weaponId ? ' selected' : '');
-  btn.dataset.id = id;
-  const c = document.createElement('canvas');
-  previewCanvases[id] = c;
-  btn.append(c);
-  btn.insertAdjacentHTML('beforeend', `<b>${w.name}</b><small>${w.desc}</small>`);
-  btn.addEventListener('click', () => {
-    state.weaponId = id;
-    ui.weaponList.querySelectorAll('.weapon').forEach(b => b.classList.toggle('selected', b.dataset.id === id));
-    if (online.room) online.updatePlayer({ weaponId: id });
-  });
-  ui.weaponList.append(btn);
+function buildWeaponRow(label, ids, slotKey) {
+  const lab = document.createElement('div');
+  lab.className = 'slot-label';
+  lab.textContent = label;
+  const row = document.createElement('div');
+  row.className = 'weapon-row' + (slotKey === 'secondaryId' ? ' sec' : '');
+  for (const id of ids) {
+    const w = WEAPONS[id];
+    const btn = document.createElement('button');
+    btn.className = 'weapon' + (id === state[slotKey] ? ' selected' : '');
+    btn.dataset.id = id;
+    const c = document.createElement('canvas');
+    previewCanvases[id] = c;
+    btn.append(c);
+    btn.insertAdjacentHTML('beforeend', `<b>${w.name}</b><small>${w.desc}</small>`);
+    btn.addEventListener('click', () => {
+      state[slotKey] = id;
+      localStorage.setItem(slotKey === 'primaryId' ? 'ga_primary' : 'ga_secondary', id);
+      row.querySelectorAll('.weapon').forEach(b => b.classList.toggle('selected', b.dataset.id === id));
+      state.weaponId = state.primaryId;
+      if (online.room) online.updatePlayer({ weaponId: state.primaryId });
+    });
+    row.append(btn);
+  }
+  ui.weaponList.append(lab, row);
 }
+buildWeaponRow('Principal', PRIMARY_IDS, 'primaryId');
+buildWeaponRow('Secundaria', SECONDARY_IDS, 'secondaryId');
+state.weaponId = state.primaryId;
 try { renderWeaponPreviews(previewCanvases); } catch (e) { console.warn('Sin miniaturas', e); }
 
 // ---- Tema de enemigos
@@ -363,7 +395,10 @@ ui.start.addEventListener('click', async () => {
 });
 
 // ---------------------------------------------------------------- Salas Online
-const MODE_LABELS = { '1v1': '1 vs 1', teams: 'Equipos', ffa: 'Todos contra todos', race: 'Carrera contra bots', horde: 'Horda cooperativa' };
+const MODE_LABELS = {
+  '1v1': '1 vs 1', teams: 'Equipos', ffa: 'Todos contra todos', elim: 'Eliminación',
+  race: 'Carrera contra bots', horde: 'Horda cooperativa',
+};
 const COLOR_LABELS = { red: 'Roja', blue: 'Azul', green: 'Verde', yellow: 'Amarilla', dark: 'Negra', light: 'Blanca' };
 
 async function connectAndRun(fn) {
@@ -460,6 +495,10 @@ function renderLobby(room, myId) {
   }
   if (state.mode === 'online' && room.status === 'lobby') {
     // Volvió al lobby desde fin de partida
+    exitSpectate();
+    streamHub.closeAll();
+    setScope(false);
+    ui.coopBoard.hidden = true;
     ui.hud.hidden = true;
     ui.gameover.hidden = true;
     state.running = false;
@@ -479,7 +518,8 @@ function renderLobby(room, myId) {
   const themeName = THEMES[room.theme]?.name || room.theme;
   const goal = room.mode === 'race' ? `${Math.round(room.duration / 60)} min · ${themeName}`
     : room.mode === 'horde' ? `${room.hordeSize} enemigos · ${themeName}`
-      : `Meta ${room.scoreLimit} bajas`;
+      : room.mode === 'elim' ? `Gana quien sume ${room.scoreLimit} rondas`
+        : `Meta ${room.scoreLimit} bajas`;
   ui.lobbyMode.textContent = `${MODE_LABELS[room.mode] || room.mode} · ${goal}${room.hasPassword ? ' · Con clave' : ''}`;
   ui.lobbyTeamRow.hidden = room.mode !== 'teams';
   const isHostNow = room.hostId === myId;
@@ -549,7 +589,6 @@ async function startOnlinePlay(room) {
   ui.menu.hidden = true;
   ui.gameover.hidden = true;
   ui.hud.hidden = false;
-  ui.grenadeBtn.hidden = true;
 
   state.mode = 'online';
   state.running = true;
@@ -562,8 +601,8 @@ async function startOnlinePlay(room) {
   state.cooldown = 0;
   state.reloading = 0;
   state.triggerHeld = false;
-
-  equipWeapon(state.weaponId);
+  refillPvpGrenades();
+  resetLoadout();
   updateOnlineStats(room, online.playerId);
   updateHUD();
 
@@ -575,26 +614,64 @@ async function startOnlinePlay(room) {
   } else {
     showBanner('Modo online sin cámara', 'Necesitás cámara trasera para detectar personas', 3500);
   }
+  // Entró a una eliminación ya empezada: mira como espectador hasta la próxima ronda
+  const meNow = (online.room || room).players.find(p => p.id === online.playerId);
+  if (room.mode === 'elim' && meNow && !meNow.alive) {
+    state.onlineAlive = false;
+    state.hp = 0;
+    updateHUD();
+    enterSpectate();
+  }
 }
 
 function updateOnlineStats(room, myId) {
   if (!room) return;
+  const me = room.players.find(p => p.id === myId);
   if (room.mode === 'teams') {
     ui.statALabel.textContent = 'ROJO';
     ui.statBLabel.textContent = 'AZUL';
     ui.wave.textContent = room.teamScores?.red ?? 0;
     ui.score.textContent = room.teamScores?.blue ?? 0;
+  } else if (room.mode === 'elim') {
+    ui.statALabel.textContent = 'RONDA';
+    ui.statBLabel.textContent = 'GANADAS';
+    ui.wave.textContent = room.round || 1;
+    ui.score.textContent = `${me?.wins ?? 0}/${room.scoreLimit}`;
   } else {
-    const me = room.players.find(p => p.id === myId);
     ui.statALabel.textContent = 'BAJAS';
     ui.statBLabel.textContent = 'META';
     ui.wave.textContent = me?.kills ?? 0;
     ui.score.textContent = room.scoreLimit ?? 5;
   }
+  renderPvpBoard(room, myId);
+}
+
+/** Marcador de la partida contra personas: bajas/muertes (o rondas ganadas) y quién sigue vivo. */
+function renderPvpBoard(room, myId) {
+  if (!room || state.mode !== 'online' || state.coop) return;
+  const elim = room.mode === 'elim';
+  const players = [...room.players].sort((a, b) =>
+    elim ? (b.wins - a.wins) || (b.kills - a.kills) : (b.kills - a.kills) || (a.deaths - b.deaths));
+  const head = elim
+    ? `<div>ELIMINACIÓN · RONDA ${room.round || 1}</div><div class="big">${players.filter(p => p.alive).length} en pie</div>`
+    : `<div>${esc(MODE_LABELS[room.mode] || room.mode).toUpperCase()} · A ${room.scoreLimit}</div>`;
+  const rows = players.slice(0, 8).map(p => {
+    const team = room.mode === 'teams' ? (p.team === 'red' ? '🔴 ' : '🔵 ') : '';
+    const val = elim ? `${p.wins}★ · ${p.kills}` : `${p.kills} / ${p.deaths}`;
+    return `<li class="${p.id === myId ? 'me' : ''}${p.alive ? '' : ' down'}"><span>${team}${esc(p.name)}</span><b>${val}</b></li>`;
+  }).join('');
+  ui.coopBoard.innerHTML = `${head}<ol>${rows}</ol>`;
+  ui.coopBoard.hidden = false;
+  if (spec.active) refreshSpectateTarget(room);
 }
 
 function handleOnlineDamaged(msg) {
   if (state.mode !== 'online') return;
+  if (msg.grenade && msg.attackerId === online.playerId) {
+    restartAnim(ui.hitmarker, 'show');
+    flashText(window.innerWidth / 2, window.innerHeight * 0.44, `¡${GRENADES[msg.grenade]?.name.toUpperCase() || 'GRANADA'}! ${msg.dmg}`, 'head');
+    return;
+  }
   if (msg.victimId === online.playerId) {
     state.hp = msg.hp;
     sfx.hurt();
@@ -613,7 +690,8 @@ function handleOnlineDamaged(msg) {
 function handleOnlineKilled(msg) {
   if (state.mode !== 'online') return;
   const head = msg.zone === 'head';
-  addKillFeed(`${msg.killerName} → ${msg.victimName} (${head ? 'CABEZA' : 'CUERPO'})`, head);
+  const how = msg.grenade ? (GRENADES[msg.grenade]?.name.toUpperCase() || 'GRANADA') : head ? 'CABEZA' : 'CUERPO';
+  addKillFeed(`${msg.killerName} → ${msg.victimName} (${how})`, head || !!msg.grenade);
   updateOnlineStats(msg.room, online.playerId);
   if (msg.killerId === online.playerId) {
     sfx.kill();
@@ -622,8 +700,19 @@ function handleOnlineKilled(msg) {
   if (msg.victimId === online.playerId) {
     state.onlineAlive = false;
     state.hp = 0;
+    setScope(false);
+    cancelAimGrenade();
+    state.triggerHeld = false;
     updateHUD();
-    showBanner('ELIMINADO', 'Reaparecés en 4 segundos…', 3800);
+    if (msg.room?.mode === 'elim') {
+      streamHub.stopAllOutgoing();
+      showBanner('ELIMINADO', 'Mirá la ronda desde la cámara de otro jugador', 2000);
+      setTimeout(() => { if (state.mode === 'online' && !state.onlineAlive && state.phase === 'play') enterSpectate(); }, 1800);
+    } else {
+      showBanner('ELIMINADO', 'Reaparecés en 4 segundos…', 3800);
+    }
+  } else if (spec.active && msg.victimId === spec.targetId) {
+    setTimeout(() => refreshSpectateTarget(online.room, true), 900);
   }
 }
 
@@ -632,14 +721,140 @@ function handleOnlineRespawned(msg) {
   if (msg.playerId === online.playerId) {
     state.onlineAlive = true;
     state.hp = 100;
+    refillPvpGrenades();
     updateHUD();
     showBanner('¡DE VUELTA!', '', 1200);
   }
+  updateOnlineStats(msg.room, online.playerId);
 }
+
+// ---------------------------------------------------------------- Eliminación por rondas
+function handleRoundOver(msg) {
+  if (state.mode !== 'online') return;
+  updateOnlineStats(msg.room, online.playerId);
+  const mine = msg.winnerId === online.playerId;
+  showBanner(mine ? '¡GANASTE LA RONDA!' : `${msg.winnerName} gana la ronda ${msg.round}`, 'La próxima arranca en 4 segundos', 3600, mine);
+  if (mine) sfx.streak();
+}
+
+function handleRoundStart(msg) {
+  if (state.mode !== 'online') return;
+  exitSpectate();
+  state.onlineAlive = true;
+  state.hp = 100;
+  state.blindT = 0;
+  state.pvpFrozenT = 0;
+  refillPvpGrenades();
+  resetLoadout();
+  updateOnlineStats(msg.room, online.playerId);
+  updateHUD();
+  showBanner(`RONDA ${msg.round}`, '¡El último en pie gana!', 1600);
+  sfx.wave();
+}
+
+/** Efecto de una granada de un rival sobre mí (cegadora, hielo o fuego). */
+function handleStatus(msg) {
+  if (state.mode !== 'online') return;
+  if (msg.attackerId === online.playerId && msg.victimId !== online.playerId) {
+    const txt = { blind: '¡CEGADO!', freeze: '¡CONGELADO!', burn: '¡EN LLAMAS!' }[msg.kind];
+    if (txt) flashText(window.innerWidth / 2, window.innerHeight * 0.4, txt, 'head');
+    return;
+  }
+  if (msg.victimId !== online.playerId) return;
+  const secs = (msg.ms || 2000) / 1000;
+  if (msg.kind === 'blind') { blindPlayer(secs, 1); sfx.flashbang(); }
+  else if (msg.kind === 'freeze') { state.pvpFrozenT = secs; sfx.freeze(); }
+  else if (msg.kind === 'burn') { restartAnim(ui.vignette, 'hit', 60); sfx.fireWhoosh(); }
+  vibrate([80, 40, 80]);
+}
+
+// ---------------------------------------------------------------- Espectador (transmisión en vivo)
+let canvasStream = null;
+/** Qué transmite este celular: la cámara; sin cámara (PC de prueba), la vista del juego. */
+function localBroadcastStream() {
+  const cam = cameraStream?.getVideoTracks().some(t => t.readyState === 'live') ? cameraStream : null;
+  if (cam) return cam;
+  if (!canvasStream && renderer.domElement.captureStream) canvasStream = renderer.domElement.captureStream(15);
+  return canvasStream;
+}
+
+const streamHub = new StreamHub(
+  (to, data) => online.sendRtc(to, data),
+  () => (state.mode === 'online' && state.onlineAlive ? localBroadcastStream() : null),
+  {
+    onRemoteStream(stream) {
+      ui.specVideo.srcObject = stream;
+      ui.specVideo.play().catch(() => {});
+    },
+    onStatus(text) { ui.specStatus.textContent = text; },
+  }
+);
+
+const spec = { active: false, targetId: null };
+
+function spectateCandidates(room) {
+  return (room?.players || []).filter(p => p.alive && p.connected && p.id !== online.playerId);
+}
+
+function enterSpectate() {
+  if (spec.active) return;
+  spec.active = true;
+  ui.spectate.hidden = false;
+  document.body.classList.add('spectating');
+  refreshSpectateTarget(online.room, true);
+}
+
+function exitSpectate() {
+  if (!spec.active) return;
+  spec.active = false;
+  spec.targetId = null;
+  streamHub.stopWatching();
+  ui.specVideo.srcObject = null;
+  ui.spectate.hidden = true;
+  document.body.classList.remove('spectating');
+}
+
+/** Si el jugador que mirabas murió o se fue, pasa a otro. */
+function refreshSpectateTarget(room, force = false) {
+  if (!spec.active) return;
+  const list = spectateCandidates(room);
+  if (!force && list.some(p => p.id === spec.targetId)) return;
+  if (!list.length) {
+    spec.targetId = null;
+    streamHub.stopWatching();
+    ui.specVideo.srcObject = null;
+    ui.specName.textContent = '—';
+    ui.specStatus.textContent = 'No queda nadie para mirar';
+    return;
+  }
+  const cur = list.find(p => p.id === spec.targetId) || list[0];
+  watchSpecTarget(cur);
+}
+
+function cycleSpectate(step) {
+  const list = spectateCandidates(online.room);
+  if (!list.length) return;
+  const i = list.findIndex(p => p.id === spec.targetId);
+  watchSpecTarget(list[(i + step + list.length) % list.length]);
+}
+
+function watchSpecTarget(p) {
+  if (spec.targetId === p.id && ui.specVideo.srcObject) return;
+  spec.targetId = p.id;
+  ui.specName.textContent = p.name;
+  ui.specVideo.srcObject = null;
+  streamHub.watchPlayer(p.id);
+}
+
+ui.specPrev.addEventListener('click', () => cycleSpectate(-1));
+ui.specNext.addEventListener('click', () => cycleSpectate(1));
 
 function handleOnlineGameOver(msg) {
   if (state.coop) { handleCoopGameOver(msg); return; }
   if (state.mode !== 'online') return;
+  exitSpectate();
+  streamHub.closeAll();
+  setScope(false);
   ui.goRank.hidden = true;
   state.phase = 'over';
   state.triggerHeld = false;
@@ -770,21 +985,80 @@ function handleHitTest(frame) {
 
 // ---------------------------------------------------------------- Partida
 function equipWeapon(id) {
-  if (weapon) { weaponRig.remove(weapon.group); fx.disposeMuzzleFlash(weapon.flash); }
-  const stats = WEAPONS[id];
-  const { group, muzzle, slide, pump, ejectPort } = buildWeaponModel(id, true);
-  weaponRig.add(group);
+  if (weapon) {
+    state.ammoBy[weapon.id] = state.ammo;
+    weaponRig.remove(weapon.group);
+    fx.disposeMuzzleFlash(weapon.flash);
+    if (weapon.flash2) fx.disposeMuzzleFlash(weapon.flash2);
+  }
+  const stats = WEAPONS[id] || WEAPONS.pistola;
+  const m = buildWeaponModel(id, true);
+  weaponRig.add(m.group);
   weapon = {
-    id, stats, group, muzzle, slide, pump, ejectPort,
-    slideBaseZ: slide ? slide.position.z : 0,
-    pumpBaseZ: pump ? pump.position.z : 0,
-    flash: fx.createMuzzleFlash(muzzle),
+    id, stats, group: m.group, muzzle: m.muzzle, slide: m.slide, pump: m.pump, ejectPort: m.ejectPort,
+    muzzle2: m.muzzle2 || null, slide2: m.slide2 || null, ejectPort2: m.ejectPort2 || null, alt: false,
+    slideBaseZ: m.slide ? m.slide.position.z : 0,
+    pumpBaseZ: m.pump ? m.pump.position.z : 0,
+    flash: fx.createMuzzleFlash(m.muzzle),
+    flash2: m.muzzle2 ? fx.createMuzzleFlash(m.muzzle2) : null,
   };
-  state.ammo = stats.mag;
+  state.weaponId = id;
+  state.ammo = state.ammoBy[id] ?? stats.mag;
   ui.weaponName.textContent = stats.name;
   ui.mag.textContent = stats.mag;
-  ui.ammoPips.innerHTML = '<i></i>'.repeat(stats.mag);
+  ui.ammoPips.innerHTML = '<i></i>'.repeat(Math.min(stats.mag, 30));
+  ui.scopeBtn.hidden = !stats.scope;
+  const other = id === state.primaryId ? state.secondaryId : state.primaryId;
+  ui.swapName.textContent = WEAPONS[other]?.name || '';
   layoutWeapon();
+}
+
+/** Arranca con el arma principal y todo cargado. */
+function resetLoadout() {
+  setScope(false);
+  state.ammoBy = {};
+  weapon = disposeWeaponKeepNothing();
+  equipWeapon(state.primaryId);
+}
+function disposeWeaponKeepNothing() {
+  if (weapon) {
+    weaponRig.remove(weapon.group);
+    fx.disposeMuzzleFlash(weapon.flash);
+    if (weapon.flash2) fx.disposeMuzzleFlash(weapon.flash2);
+  }
+  return null;
+}
+
+function swapWeapon() {
+  if (state.phase !== 'play' || !weapon || state.swapLock > 0) return;
+  if (state.mode === 'online' && !state.onlineAlive) return;
+  const next = weapon.id === state.primaryId ? state.secondaryId : state.primaryId;
+  if (next === weapon.id) return;
+  setScope(false);
+  state.reloading = 0;
+  equipWeapon(next);
+  state.cooldown = Math.max(state.cooldown, 0.3);
+  state.swapLock = 0.35;
+  recoil.reloadDip = 1; // baja y vuelve a subir: animación de cambio
+  sfx.swap();
+  updateHUD();
+}
+
+const SCOPE_FOV = 22;
+function setScope(on) {
+  on = !!on && !!weapon?.stats.scope && state.phase === 'play' && !renderer.xr.isPresenting;
+  if (state.scoped === on) return;
+  state.scoped = on;
+  camera.fov = on ? SCOPE_FOV : 62;
+  camera.updateProjectionMatrix();
+  const zoom = Math.tan(THREE.MathUtils.degToRad(31)) / Math.tan(THREE.MathUtils.degToRad(SCOPE_FOV / 2));
+  document.body.style.setProperty('--zoom', zoom.toFixed(3));
+  document.body.classList.toggle('scoped', on);
+  ui.scopeOverlay.hidden = !on;
+  ui.scopeBtn.classList.toggle('on', on);
+  weaponRig.visible = !on;
+  look.sensitivity = on ? 0.35 : 1;
+  sfx.zoom();
 }
 
 function layoutWeapon() {
@@ -818,12 +1092,13 @@ function newGame() {
   Object.assign(state, {
     running: true, hp: 100, score: 0, wave: 0, kills: 0, headshots: 0, shots: 0, hits: 0,
     cooldown: 0, reloading: 0, triggerHeld: false,
-    grenades: 1, streak: 0, streakTimer: 0, bestStreak: 0, mult: 1,
+    gInv: { frag: 1, flash: 1, ice: 1, fire: 1 }, gType: 'frag', fireZones: [], blindT: 0, pvpFrozenT: 0,
+    streak: 0, streakTimer: 0, bestStreak: 0, mult: 1,
     firstGrenadeShown: false, bossSpawnedThisWave: false, reviveHintShown: false,
     spawnQueue: 0, spawnTimer: 0, waveDelay: state.coop ? 0 : 1.2,
     coopDown: false,
   });
-  equipWeapon(state.weaponId);
+  resetLoadout();
   ui.gameover.hidden = true;
   if (state.mode === 'ar') {
     state.phase = 'scan';
@@ -933,6 +1208,7 @@ function spawnPickup(kind = 'grenade', pos = null) {
   p.y = currentFloorY();
 
   const pickup = new Pickup(scene, p, kind);
+  if (kind === 'grenade') pickup.gtype = randomGrenadeType();
   state.pickups.push(pickup);
   if (kind === 'grenade' && !state.firstGrenadeShown) {
     state.firstGrenadeShown = true;
@@ -946,9 +1222,10 @@ function collectPickup(pickup) {
   pickup.collect();
   const sp = toScreen(pickup.root.position.clone().setY(pickup.root.position.y + 0.35));
   if (pickup.kind === 'grenade') {
-    state.grenades = Math.min(3, state.grenades + 1);
+    const gt = pickup.gtype || 'frag';
+    addGrenade(gt);
     sfx.pickup();
-    flashText(sp.x, sp.y, '+1 GRANADA', 'head');
+    flashText(sp.x, sp.y, `+1 ${GRENADES[gt].name.toUpperCase()}`, 'head');
   } else {
     state.hp = Math.min(100, state.hp + 35);
     sfx.heal();
@@ -1096,9 +1373,10 @@ function explodeAt(pos, radius = null, palette = 'fire', hurtEnemies = true) {
     if (p.alive && p.kind === 'grenade' && p.root.position.distanceTo(pos) < rad) {
       p.alive = false;
       const chainPos = p.root.position.clone();
+      const gt = p.gtype || 'frag';
       setTimeout(() => {
         p.dispose();
-        if (state.running) explodeAt(chainPos, rad);
+        if (state.running) detonate(gt, chainPos);
       }, 150);
     }
   }
@@ -1110,7 +1388,85 @@ function explodeAt(pos, radius = null, palette = 'fire', hurtEnemies = true) {
   }
   updateHUD();
 }
-function grenadeThrowParams() {
+// ---------------------------------------------------------------- Granadas
+const GRENADES = {
+  frag: { name: 'Explosiva', color: '#ff8a3a', led: '255,60,40' },
+  flash: { name: 'Cegadora', color: '#f2f6ff', led: '255,255,255' },
+  ice: { name: 'Hielo', color: '#6fd6ff', led: '90,200,255' },
+  fire: { name: 'Incendiaria', color: '#ff5a1a', led: '255,140,30' },
+};
+const GRENADE_ORDER = ['frag', 'flash', 'ice', 'fire'];
+const GRENADE_MAX = 3;
+
+function randomGrenadeType() {
+  const r = Math.random();
+  return r < 0.4 ? 'frag' : r < 0.6 ? 'flash' : r < 0.8 ? 'ice' : 'fire';
+}
+function grenadeTotal() { return GRENADE_ORDER.reduce((n, t) => n + (state.gInv[t] || 0), 0); }
+function addGrenade(type) {
+  state.gInv[type] = Math.min(GRENADE_MAX, (state.gInv[type] || 0) + 1);
+  if (!state.gInv[state.gType]) state.gType = type;
+  renderGrenadeHUD();
+}
+function selectGrenade(type) {
+  if (!GRENADES[type]) return;
+  state.gType = type;
+  renderGrenadeHUD();
+}
+/** Si la elegida se acabó, pasa a la siguiente que quede. */
+function ensureGrenadeType() {
+  if (state.gInv[state.gType] > 0) return;
+  const next = GRENADE_ORDER.find(t => state.gInv[t] > 0);
+  if (next) state.gType = next;
+}
+function refillPvpGrenades() {
+  state.gInv = { frag: 1, flash: 1, ice: 1, fire: 1 };
+  state.gType = 'flash';
+}
+
+let grenadeHudKey = '';
+function renderGrenadeHUD() {
+  ensureGrenadeType();
+  const key = state.gType + GRENADE_ORDER.map(t => state.gInv[t] || 0).join('');
+  ui.grenadeCount.textContent = state.gInv[state.gType] || 0;
+  ui.grenadeBtn.classList.toggle('empty', grenadeTotal() <= 0);
+  if (key === grenadeHudKey) return;
+  grenadeHudKey = key;
+  ui.grenadeBtn.style.setProperty('--gcolor', GRENADES[state.gType].color);
+  ui.grenadeGhost.style.setProperty('--gcolor', GRENADES[state.gType].color);
+  ui.grenadeTypes.innerHTML = GRENADE_ORDER.filter(t => t !== state.gType).map(t => {
+    const n = state.gInv[t] || 0;
+    return `<button type="button" data-g="${t}" class="${n ? '' : 'none'}" style="--gcolor:${GRENADES[t].color}" aria-label="${GRENADES[t].name}"><i></i><b>${n}</b></button>`;
+  }).join('');
+}
+ui.grenadeTypes.addEventListener('pointerdown', (e) => {
+  e.stopPropagation();
+  const b = e.target.closest('button[data-g]');
+  if (b && state.gInv[b.dataset.g] > 0) { selectGrenade(b.dataset.g); sfx.pin(); }
+});
+
+/** Punto del piso bajo un punto de la pantalla (para tirar arrastrando). */
+const ndc = new THREE.Vector2();
+function screenToFloor(x, y) {
+  ndc.set((x / window.innerWidth) * 2 - 1, -(y / window.innerHeight) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  const o = raycaster.ray.origin, d = raycaster.ray.direction;
+  const floorY = currentFloorY();
+  const maxD = state.mode === 'ar' ? 7 : 16;
+  const minD = state.mode === 'ar' ? 0.8 : 1.5;
+  let t = d.y < -0.01 ? (floorY - o.y) / d.y : Infinity;
+  const p = new THREE.Vector3();
+  const horiz = Math.hypot(d.x, d.z) || 1;
+  if (!isFinite(t) || t * horiz > maxD) t = maxD / horiz;
+  p.copy(o).addScaledVector(d, t);
+  const dx = p.x - o.x, dz = p.z - o.z;
+  const dist = Math.hypot(dx, dz);
+  if (dist < minD) { const k = minD / Math.max(dist, 0.001); p.x = o.x + dx * k; p.z = o.z + dz * k; }
+  p.y = floorY;
+  return p;
+}
+
+function grenadeThrowParams(target = null) {
   camera.updateMatrixWorld(true);
   camera.getWorldPosition(camPos);
   camera.getWorldDirection(camDir);
@@ -1118,9 +1474,25 @@ function grenadeThrowParams() {
   const up = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1);
 
   const start = camPos.clone().addScaledVector(right, 0.15).addScaledVector(up, -0.1).addScaledVector(camDir, 0.3);
+  if (target) {
+    // Tiro parabólico que cae justo en el punto elegido
+    const dist = Math.hypot(target.x - start.x, target.z - start.z);
+    const T = THREE.MathUtils.clamp(0.45 + dist * 0.05, 0.55, 1.3);
+    const vel = new THREE.Vector3(
+      (target.x - start.x) / T,
+      (target.y + 0.07 - start.y + 0.5 * 9.8 * T * T) / T,
+      (target.z - start.z) / T
+    );
+    return { start, vel, fuse: T + 0.3 };
+  }
   const speed = state.mode === 'ar' ? 5.5 : 11.0;
   const vel = camDir.clone().multiplyScalar(speed).addScaledVector(up, 2.5);
-  return { start, vel };
+  return { start, vel, fuse: 1.6 };
+}
+
+function grenadeRadius(type = state.gType) {
+  const base = state.mode === 'ar' ? 2.2 : 3.5;
+  return type === 'flash' ? base * 1.6 : type === 'fire' ? base * 0.85 : base;
 }
 
 function updateGrenadeTrajectory() {
@@ -1129,7 +1501,7 @@ function updateGrenadeTrajectory() {
     trajRing.visible = false;
     return;
   }
-  const { start, vel } = grenadeThrowParams();
+  const { start, vel } = grenadeThrowParams(state.grenadeTarget);
   const floorY = currentFloorY();
   const p = start.clone();
   const v = vel.clone();
@@ -1155,36 +1527,155 @@ function updateGrenadeTrajectory() {
   trajPoints.visible = true;
 
   if (hitFloor) {
-    const rad = state.mode === 'ar' ? 2.2 : 3.5;
     trajRing.position.set(p.x, floorY + 0.02, p.z);
-    trajRing.scale.setScalar(rad);
+    trajRing.scale.setScalar(grenadeRadius());
+    trajRing.material.color.set(GRENADES[state.gType].color);
     trajRing.visible = true;
   } else {
     trajRing.visible = false;
   }
 }
 
+function canThrowGrenade() {
+  if (state.phase !== 'play' || state.coopDown) return false;
+  if (state.mode === 'online' && !state.onlineAlive) return false;
+  ensureGrenadeType();
+  return (state.gInv[state.gType] || 0) > 0;
+}
+
 function startAimGrenade() {
-  if (state.phase !== 'play' || state.grenades <= 0 || state.aimingGrenade) return;
+  if (!canThrowGrenade() || state.aimingGrenade) return;
   state.aimingGrenade = true;
   ui.grenadeBtn.classList.add('aiming');
   sfx.pin();
 }
 
-function throwGrenade() {
-  if (state.phase !== 'play' || state.grenades <= 0) return null;
+function cancelAimGrenade() {
   state.aimingGrenade = false;
+  state.grenadeTarget = null;
   ui.grenadeBtn.classList.remove('aiming');
+  ui.grenadeGhost.classList.remove('on');
   trajPoints.visible = false;
   trajRing.visible = false;
+}
 
-  state.grenades--;
-  const { start, vel } = grenadeThrowParams();
-  const g = new Grenade(scene, start, vel, currentFloorY(), 1.6, (pos) => explodeAt(pos));
+function throwGrenade(target = null) {
+  if (!canThrowGrenade()) { cancelAimGrenade(); return null; }
+  const type = state.gType;
+  const params = grenadeThrowParams(target);
+  cancelAimGrenade();
+  state.gInv[type]--;
+  const g = new Grenade(scene, params.start, params.vel, currentFloorY(), params.fuse,
+    (pos) => detonate(type, pos, true), GRENADES[type].led);
   state.grenadesLive.push(g);
   sfx.throw();
+  renderGrenadeHUD();
   updateHUD();
   return g;
+}
+
+/**
+ * Explota una granada de cualquier tipo.
+ * mine: la tiré yo (online contra personas: solo la mía puede afectar a un rival).
+ */
+function detonate(type, pos, mine = false) {
+  if (!state.running) return;
+  const floorY = currentFloorY();
+  const rad = grenadeRadius(type);
+  if (type === 'frag') explodeAt(pos);
+  else if (type === 'flash') {
+    fx.explosion(pos, rad * 0.35, floorY, 'flash');
+    sfx.flashbang();
+    vibrate([30, 20, 60]);
+    for (const e of state.enemies) {
+      if (e.alive && e.centerWorld(new THREE.Vector3()).distanceTo(pos) < rad) e.stun(4.2);
+    }
+  } else if (type === 'ice') {
+    fx.explosion(pos, rad * 0.7, floorY, 'ice');
+    sfx.freeze();
+    vibrate([40, 30, 40]);
+    for (const e of state.enemies) {
+      if (!e.alive) continue;
+      const c = e.centerWorld(new THREE.Vector3());
+      if (c.distanceTo(pos) < rad) {
+        e.freeze(3.8);
+        registerHit(e, 15, false, null, null, false);
+      }
+    }
+  } else if (type === 'fire') {
+    fx.explosion(pos, rad * 0.5, floorY, 'napalm');
+    sfx.fireWhoosh();
+    vibrate([60, 30, 60]);
+    state.fireZones.push({ pos: new THREE.Vector3(pos.x, floorY, pos.z), radius: rad, t: 5.5, tick: 0 });
+    for (const e of state.enemies) {
+      if (!e.alive) continue;
+      if (Math.hypot(e.root.position.x - pos.x, e.root.position.z - pos.z) < rad) registerHit(e, 25, false, null, null, false);
+    }
+  }
+
+  // Encandilarse con la propia cegadora si estás mirando
+  if (type === 'flash') {
+    camera.getWorldPosition(camPos);
+    camera.getWorldDirection(camDir);
+    tmpV.copy(pos).sub(camPos);
+    const d = tmpV.length();
+    const facing = tmpV.normalize().dot(camDir);
+    if (d < 10 && facing > 0.35) {
+      const amount = THREE.MathUtils.clamp((facing - 0.35) / 0.65, 0, 1) * THREE.MathUtils.clamp(1.4 - d / 10, 0.3, 1);
+      blindPlayer(0.5 + amount * 2.2, 0.6 + amount * 0.4);
+    }
+  }
+
+  // Online contra personas: si la explosión cae sobre un rival que ve la cámara, el servidor le aplica el efecto
+  if (mine && state.mode === 'online' && state.onlineAlive) {
+    const sp = tmpV2.copy(pos).setY(pos.y + 0.8).project(camera);
+    if (sp.z < 1 && Math.abs(sp.x) < 1.2 && Math.abs(sp.y) < 1.2) {
+      const near = poseDetector.personAt(ui.video, (sp.x + 1) / 2, (1 - sp.y) / 2, type === 'flash' ? 0.25 : 0.12);
+      if (near) online.sendGrenade(type, near.color);
+    }
+  }
+}
+
+function blindPlayer(seconds, strength = 1) {
+  if (seconds <= 0) return;
+  state.blindT = Math.max(state.blindT, seconds);
+  state.blindMax = Math.max(state.blindT, 0.01);
+  state.blindStrength = Math.max(state.blindStrength || 0, strength);
+}
+
+/** Fuego en el piso: daño cada 0,4 s a los enemigos (y a vos si estás parado encima). */
+function updateFireZones(dt) {
+  if (!state.fireZones.length) return;
+  camera.getWorldPosition(camPos);
+  for (const z of state.fireZones) {
+    z.t -= dt;
+    fx.flames(z.pos, z.radius * (z.t < 1 ? Math.max(0.2, z.t) : 1), dt);
+    z.tick -= dt;
+    if (z.tick > 0) continue;
+    z.tick = 0.4;
+    for (const e of state.enemies) {
+      if (!e.alive) continue;
+      if (Math.hypot(e.root.position.x - z.pos.x, e.root.position.z - z.pos.z) < z.radius) {
+        registerHit(e, 9, false, null, null, false);
+      }
+    }
+    if (state.mode !== 'online' && Math.hypot(camPos.x - z.pos.x, camPos.z - z.pos.z) < z.radius * 0.7) damagePlayer(4, null);
+  }
+  state.fireZones = state.fireZones.filter(z => z.t > 0);
+}
+
+/** Pantalla blanca (cegadora) y escarcha (hielo del rival). */
+function updateStatusOverlays(dt) {
+  if (state.blindT > 0) {
+    state.blindT = Math.max(0, state.blindT - dt);
+    const k = state.blindT / state.blindMax;
+    ui.blind.style.opacity = (Math.min(1, k * 1.6) * (state.blindStrength || 1)).toFixed(3);
+    if (state.blindT === 0) state.blindStrength = 0;
+  } else if (ui.blind.style.opacity !== '0') ui.blind.style.opacity = '0';
+  if (state.pvpFrozenT > 0) {
+    state.pvpFrozenT = Math.max(0, state.pvpFrozenT - dt);
+    ui.frost.style.opacity = Math.min(1, state.pvpFrozenT * 1.5).toFixed(3);
+  } else if (ui.frost.style.opacity !== '0') ui.frost.style.opacity = '0';
 }
 
 // ---------------------------------------------------------------- Disparo
@@ -1192,8 +1683,11 @@ function tryFire() {
   if (state.phase !== 'play' || !weapon) return;
   if (state.mode === 'online' && !state.onlineAlive) return;
   if (state.coopDown) return;
+  if (state.pvpFrozenT > 0) { sfx.empty(); return; }
   if (state.reloading > 0 || state.cooldown > 0) return;
   const w = weapon.stats;
+  // Doble pistola: alterna la mano que dispara
+  const leftHand = !!(w.dual && weapon.muzzle2 && (weapon.alt = !weapon.alt));
   if (state.ammo <= 0) { sfx.empty(); startReload(); return; }
 
   state.ammo--;
@@ -1205,7 +1699,8 @@ function tryFire() {
   camera.getWorldDirection(camDir);
   const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
   const up = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1);
-  const muzzlePos = weapon.muzzle.getWorldPosition(new THREE.Vector3());
+  const muzzlePos = (leftHand ? weapon.muzzle2 : weapon.muzzle).getWorldPosition(new THREE.Vector3());
+  if (state.scoped) muzzlePos.copy(camPos).addScaledVector(up, -0.05).addScaledVector(camDir, 0.3);
 
   if (state.mode === 'online') {
     fx.tracer(muzzlePos, tmpV.copy(camPos).addScaledVector(camDir, 18));
@@ -1226,25 +1721,38 @@ function tryFire() {
         .normalize();
       raycaster.set(camPos, dir);
       raycaster.far = 60;
-      const hit = raycaster.intersectObjects(targets, false)[0];
-      if (hit) {
+      const hits = raycaster.intersectObjects(targets, false);
+      // El francotirador atraviesa hasta `pierce` enemigos
+      const pierce = w.pierce || 1;
+      const hitEnemies = new Set();
+      let lastPoint = null;
+      let boomed = false;
+      for (const hit of hits) {
         const { enemy, part, pickup } = hit.object.userData;
         if (pickup && pickup.alive && pickup.kind === 'grenade') {
           const boomPos = pickup.root.position.clone();
+          const gt = pickup.gtype || 'frag';
           pickup.dispose();
-          fx.tracer(muzzlePos, hit.point);
-          explodeAt(boomPos);
+          lastPoint = hit.point;
+          detonate(gt, boomPos);
+          boomed = true;
           break;
         }
-        if (enemy) {
-          const dmg = w.damage[part];
-          const r = results.get(enemy) || { dmg: 0, head: false, point: hit.point, dir };
-          r.dmg += dmg;
-          r.head = r.head || part === 'head';
-          results.set(enemy, r);
-          fx.tracer(muzzlePos, hit.point);
-          fx.impact(hit.point, part === 'head' ? 0xff4040 : 0xffd080);
-        }
+        if (!enemy || hitEnemies.has(enemy)) continue;
+        hitEnemies.add(enemy);
+        let dmg = w.damage[part];
+        if (enemy.frozen) dmg = Math.round(dmg * 1.5); // congelado: más frágil
+        const r = results.get(enemy) || { dmg: 0, head: false, point: hit.point, dir };
+        r.dmg += dmg;
+        r.head = r.head || part === 'head';
+        results.set(enemy, r);
+        lastPoint = hit.point;
+        fx.impact(hit.point, enemy.frozen ? 0xbff0ff : part === 'head' ? 0xff4040 : 0xffd080);
+        if (hitEnemies.size >= pierce) break;
+      }
+      if (lastPoint) {
+        fx.tracer(muzzlePos, lastPoint, w.scope ? 0xfff2c0 : 0xffe08a, w.scope ? 0.012 : null);
+        if (boomed) break;
       } else {
         fx.tracer(muzzlePos, tmpV.copy(camPos).addScaledVector(dir, 25));
         if (dir.y < -0.01) {
@@ -1271,15 +1779,19 @@ function tryFire() {
 
   sfx[w.sound]();
   vibrate(w.pellets > 1 ? 40 : 15);
-  fx.showMuzzleFlash(weapon.flash, w.pellets > 1 ? 0.22 : 0.14);
+  fx.showMuzzleFlash(leftHand ? weapon.flash2 : weapon.flash, w.pellets > 1 || w.scope ? 0.22 : 0.14);
   fx.shake = Math.max(fx.shake, w.pellets > 1 ? 0.25 : 0.08);
   recoil.kick = Math.min(recoil.kick + w.recoil, 0.25);
 
   if (weapon.id === 'escopeta') {
     recoil.pumpT = 0.35;
     setTimeout(() => { if (weapon?.id === 'escopeta') ejectShell(right, up, 0xcc2222); }, 220);
+  } else if (weapon.id === 'revolver') {
+    weapon.slide.rotation.z += Math.PI / 3; // gira el tambor; los casquillos salen al recargar
+  } else if (weapon.id === 'francotirador') {
+    setTimeout(() => { if (weapon?.id === 'francotirador') ejectShell(right, up, 0xc9a14a); }, 550);
   } else {
-    ejectShell(right, up, 0xc9a14a);
+    ejectShell(right, up, 0xc9a14a, leftHand);
   }
 
   restartAnim(ui.crosshair, 'kick', 90);
@@ -1287,9 +1799,10 @@ function tryFire() {
   updateHUD();
 }
 
-function ejectShell(right, up, color) {
-  if (!weapon?.ejectPort) return;
-  const pos = weapon.ejectPort.getWorldPosition(new THREE.Vector3());
+function ejectShell(right, up, color, leftHand = false) {
+  const port = leftHand ? weapon?.ejectPort2 : weapon?.ejectPort;
+  if (!port) return;
+  const pos = port.getWorldPosition(new THREE.Vector3());
   const vel = right.clone().multiplyScalar(1.4 + Math.random() * 0.5)
     .addScaledVector(up, 1.1 + Math.random() * 0.4)
     .add(new THREE.Vector3((Math.random() - 0.5) * 0.3, 0, (Math.random() - 0.5) * 0.3));
@@ -1307,6 +1820,7 @@ function hitTargets(includeGrenadePickups = false) {
 
 function startReload() {
   if (!weapon || state.reloading > 0 || state.ammo === weapon.stats.mag || state.phase !== 'play') return;
+  setScope(false);
   state.reloading = weapon.stats.reload;
   sfx.reload();
   updateHUD();
@@ -1399,6 +1913,7 @@ const enemyCtx = {
   onLeap() { sfx.screech(); },
 };
 function gameOver() {
+  setScope(false);
   if (state.coop) { coopGoDown(); return; }
   state.phase = 'over';
   state.triggerHeld = false;
@@ -1672,12 +2187,12 @@ function updateHUD() {
   ui.ammo.parentElement.parentElement.classList.toggle('empty', state.ammo === 0);
 
   const pips = ui.ammoPips.children;
+  const perPip = weapon ? Math.max(1, weapon.stats.mag / pips.length) : 1;
   for (let i = 0; i < pips.length; i++) {
-    pips[i].classList.toggle('spent', i >= state.ammo);
+    pips[i].classList.toggle('spent', i * perPip >= state.ammo);
   }
 
-  ui.grenadeCount.textContent = state.grenades;
-  ui.grenadeBtn.classList.toggle('empty', state.grenades <= 0);
+  renderGrenadeHUD();
 }
 let bannerTimer = null;
 function showBanner(title, sub = '', ms = 2000, isBoss = false) {
@@ -1796,19 +2311,51 @@ for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) {
   ui.fire.addEventListener(ev, () => { state.triggerHeld = false; ui.fire.classList.remove('pressed'); });
 }
 
+// Granada: mantener y soltar tira hacia adelante; arrastrar el ícono la tira donde lo soltás.
+// Usa su propio dedo (pointer capture), así se puede seguir disparando con el otro.
+let gDrag = null;
 ui.grenadeBtn.addEventListener('pointerdown', (e) => {
   e.stopPropagation();
   initAudio();
+  if (gDrag) return;
+  if (!canThrowGrenade()) { sfx.empty(); return; }
+  gDrag = { id: e.pointerId, x0: e.clientX, y0: e.clientY, dragging: false };
+  try { ui.grenadeBtn.setPointerCapture(e.pointerId); } catch { /* noop */ }
   startAimGrenade();
+});
+ui.grenadeBtn.addEventListener('pointermove', (e) => {
+  if (!gDrag || e.pointerId !== gDrag.id) return;
+  if (!gDrag.dragging && Math.hypot(e.clientX - gDrag.x0, e.clientY - gDrag.y0) > 22) {
+    gDrag.dragging = true;
+    ui.grenadeGhost.classList.add('on');
+  }
+  if (gDrag.dragging) {
+    ui.grenadeGhost.style.transform = `translate(${e.clientX}px, ${e.clientY}px)`;
+    state.grenadeTarget = screenToFloor(e.clientX, e.clientY);
+  }
 });
 ui.grenadeBtn.addEventListener('pointerup', (e) => {
   e.stopPropagation();
-  if (state.aimingGrenade) throwGrenade();
+  if (!gDrag || e.pointerId !== gDrag.id) return;
+  const drag = gDrag;
+  gDrag = null;
+  if (!state.aimingGrenade) return;
+  if (drag.dragging) {
+    const r = ui.grenadeBtn.getBoundingClientRect();
+    const backOnButton = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    if (backOnButton) { cancelAimGrenade(); return; } // soltarla sobre el botón cancela
+    throwGrenade(screenToFloor(e.clientX, e.clientY));
+  } else {
+    throwGrenade();
+  }
 });
 ui.grenadeBtn.addEventListener('pointercancel', () => {
-  state.aimingGrenade = false;
-  ui.grenadeBtn.classList.remove('aiming');
+  gDrag = null;
+  cancelAimGrenade();
 });
+
+ui.swap.addEventListener('pointerdown', (e) => { e.stopPropagation(); initAudio(); swapWeapon(); });
+ui.scopeBtn.addEventListener('pointerdown', (e) => { e.stopPropagation(); initAudio(); setScope(!state.scoped); });
 
 ui.reload.addEventListener('click', () => startReload());
 ui.exit.addEventListener('click', () => exitToMenu());
@@ -1827,6 +2374,10 @@ window.addEventListener('keydown', (e) => {
   if (e.code === 'Space') { e.preventDefault(); if (!state.triggerHeld) { state.triggerHeld = true; tryFire(); } }
   if (e.code === 'KeyR') startReload();
   if (e.code === 'KeyG' && !e.repeat) startAimGrenade();
+  if (e.code === 'KeyQ' && !e.repeat) swapWeapon();
+  if (e.code === 'KeyE' && !e.repeat) setScope(!state.scoped);
+  const n = ['Digit1', 'Digit2', 'Digit3', 'Digit4'].indexOf(e.code);
+  if (n >= 0 && state.gInv[GRENADE_ORDER[n]] > 0) selectGrenade(GRENADE_ORDER[n]);
 });
 window.addEventListener('keyup', (e) => {
   if (e.code === 'Space') state.triggerHeld = false;
@@ -1834,6 +2385,9 @@ window.addEventListener('keyup', (e) => {
 });
 
 function exitToMenu() {
+  setScope(false);
+  exitSpectate();
+  streamHub.closeAll();
   state.running = false;
   state.phase = 'idle';
   state.triggerHeld = false;
@@ -1933,6 +2487,9 @@ function loop(time, frame) {
     } else if (state.phase === 'play') {
       if (state.coop) coopTick(dt);
       if (state.cooldown > 0) state.cooldown -= dt;
+      if (state.swapLock > 0) state.swapLock -= dt;
+      updateStatusOverlays(dt);
+      updateFireZones(dt);
       if (state.reloading > 0) {
         state.reloading -= dt;
         if (state.reloading <= 0) { state.ammo = weapon.stats.mag; updateHUD(); }
@@ -2062,8 +2619,10 @@ function loop(time, frame) {
       recoil.reloadDip * 0.5 - recoil.swayX * 1.5
     );
 
-    if (weapon.slide) {
-      weapon.slide.position.z = weapon.slideBaseZ + recoil.kick * 0.25;
+    if (weapon.slide && weapon.id !== 'revolver') {
+      const kickR = weapon.stats.dual ? (weapon.alt ? 0.3 : 1) : 1;
+      weapon.slide.position.z = weapon.slideBaseZ + recoil.kick * 0.25 * kickR;
+      if (weapon.slide2) weapon.slide2.position.z = weapon.slideBaseZ + recoil.kick * 0.25 * (weapon.alt ? 1 : 0.3);
     }
     if (weapon.pump && recoil.pumpT > 0) {
       recoil.pumpT = Math.max(0, recoil.pumpT - dt);
@@ -2072,6 +2631,7 @@ function loop(time, frame) {
     }
 
     fx.updateMuzzleFlash(weapon.flash, dt);
+    if (weapon.flash2) fx.updateMuzzleFlash(weapon.flash2, dt);
   }
   prevCamPos.copy(camPos);
   fx.update(dt);

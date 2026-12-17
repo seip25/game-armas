@@ -1,16 +1,32 @@
 const PORT = Number(process.env.PORT) || 3006;
 const HOSTNAME = process.env.HOST || '127.0.0.1';
 
+// Daño contra personas (100 de vida). Mantener los ids en sincronía con js/weapons.js.
 const WEAPON_DAMAGE = {
   pistola: { body: 34, head: 100 },
   rifle: { body: 20, head: 60 },
   escopeta: { body: 55, head: 100 },
+  francotirador: { body: 80, head: 100 },
+  subfusil: { body: 13, head: 40 },
+  revolver: { body: 50, head: 100 },
+  dobles: { body: 22, head: 70 },
 };
+
+// Granadas contra personas: daño y efecto en la pantalla del que la recibe
+const GRENADE_EFFECTS = {
+  frag: { dmg: 55 },
+  fire: { dmg: 35, status: 'burn', ms: 2500 },
+  ice: { dmg: 15, status: 'freeze', ms: 2500 },
+  flash: { dmg: 0, status: 'blind', ms: 3500 },
+};
+const ROUND_PAUSE_MS = 4000;
 
 const MODES = {
   '1v1': { kind: 'pvp', maxPlayers: 2, scoreLimit: 5, minPlayers: 2 },
   teams: { kind: 'pvp', maxPlayers: 12, scoreLimit: 10, minPlayers: 2 },
   ffa: { kind: 'pvp', maxPlayers: 12, scoreLimit: 8, minPlayers: 2 },
+  // Eliminación: sin reaparecer hasta la próxima ronda; gana la ronda el último en pie.
+  elim: { kind: 'pvp', maxPlayers: 12, scoreLimit: 3, minPlayers: 2, rounds: true },
   // Cooperativos / contra bots: cada celular pelea contra sus propios bots y el servidor suma.
   race: { kind: 'bots', maxPlayers: 8, scoreLimit: 0, minPlayers: 1 },
   horde: { kind: 'bots', maxPlayers: 6, scoreLimit: 0, minPlayers: 1 },
@@ -120,6 +136,7 @@ function serializeRoom(room) {
     hordeSize: room.hordeSize,
     remaining: room.remaining,
     totalKills: room.totalKills,
+    round: room.round || 0,
     remainingMs: room.endsAt ? Math.max(0, room.endsAt - Date.now()) : null,
     startInMs: room.botStartAt ? Math.max(0, room.botStartAt - Date.now()) : null,
     hasPassword: Boolean(room.password),
@@ -139,6 +156,7 @@ function serializeRoom(room) {
       kills: p.kills,
       deaths: p.deaths,
       score: p.score,
+      wins: p.wins || 0,
       down: !!p.down,
     })),
   };
@@ -218,12 +236,108 @@ function finalizeRemove(roomId, playerId) {
     room.status = 'lobby';
   }
   if (room.status === 'playing' && room.mode === 'horde') checkHordeWipe(room);
+  if (room.status === 'playing' && MODES[room.mode].rounds) checkRoundEnd(room);
 
   broadcast(room, { type: 'room_state', room: serializeRoom(room) });
 }
 
+// ---------------------------------------------- Rondas (eliminación)
+function checkRoundEnd(room) {
+  if (room.status !== 'playing' || room.roundOver) return;
+  const alive = Array.from(room.players.values()).filter((p) => p.alive && p.connected !== false);
+  if (alive.length > 1) return;
+  room.roundOver = true;
+  const winner = alive[0] || null;
+  if (winner) winner.wins = (winner.wins || 0) + 1;
+  if (winner && winner.wins >= room.scoreLimit) {
+    room.status = 'finished';
+    const serialized = serializeRoom(room);
+    broadcast(room, { type: 'game_over', winner: winner.name, room: serialized });
+    return;
+  }
+  broadcast(room, {
+    type: 'round_over', round: room.round, winnerId: winner?.id ?? null, winnerName: winner?.name ?? 'Nadie',
+    room: serializeRoom(room),
+  });
+  room.roundTimer = setTimeout(() => {
+    room.roundTimer = null;
+    if (!rooms.has(room.id) || room.status !== 'playing') return;
+    startRound(room, room.round + 1);
+  }, ROUND_PAUSE_MS);
+}
+
+function startRound(room, n) {
+  room.round = n;
+  room.roundOver = false;
+  for (const p of room.players.values()) {
+    p.hp = 100;
+    p.alive = true;
+  }
+  broadcast(room, { type: 'round_start', round: n, room: serializeRoom(room) });
+}
+
+/** Daño de un jugador a otro (disparo o granada). Maneja muerte, puntaje, fin de partida y reaparición. */
+function applyPvpDamage(room, player, victim, dmg, zone, extra = {}) {
+  victim.hp = Math.max(0, victim.hp - dmg);
+  broadcast(room, {
+    type: 'damaged',
+    attackerId: player.id,
+    attackerName: player.name,
+    victimId: victim.id,
+    dmg,
+    zone,
+    hp: victim.hp,
+    ...extra,
+  });
+  if (victim.hp > 0) return;
+
+  victim.alive = false;
+  victim.deaths++;
+  player.kills++;
+  if (room.mode === 'teams' && player.team) {
+    room.teamScores[player.team] = (room.teamScores[player.team] || 0) + 1;
+  }
+
+  let winner = null;
+  if (room.mode === 'teams') {
+    if (room.teamScores.red >= room.scoreLimit) winner = 'Equipo Rojo';
+    else if (room.teamScores.blue >= room.scoreLimit) winner = 'Equipo Azul';
+  } else if (!MODES[room.mode].rounds && player.kills >= room.scoreLimit) {
+    winner = player.name;
+  }
+
+  if (winner) room.status = 'finished';
+  const serialized = serializeRoom(room);
+  broadcast(room, {
+    type: 'killed',
+    killerId: player.id,
+    killerName: player.name,
+    victimId: victim.id,
+    victimName: victim.name,
+    zone,
+    grenade: extra.grenade || null,
+    room: serialized,
+  });
+  if (winner) {
+    broadcast(room, { type: 'game_over', winner, room: serialized });
+    return;
+  }
+  if (MODES[room.mode].rounds) {
+    checkRoundEnd(room); // en eliminación no se reaparece: queda de espectador
+    return;
+  }
+  victim.respawnTimer = setTimeout(() => {
+    victim.respawnTimer = null;
+    if (!rooms.has(room.id) || room.status !== 'playing') return;
+    victim.hp = 100;
+    victim.alive = true;
+    broadcast(room, { type: 'respawned', playerId: victim.id, room: serializeRoom(room) });
+  }, 4000);
+}
+
 function clearRoomTimers(room) {
   if (room.timer) { clearTimeout(room.timer); room.timer = null; }
+  if (room.roundTimer) { clearTimeout(room.roundTimer); room.roundTimer = null; }
   room.endsAt = null;
   room.botStartAt = null;
   if (room.bots) room.bots.clear();
@@ -359,6 +473,7 @@ function newPlayer(ws, id, msg, team) {
     deaths: 0,
     score: 0,
     down: false,
+    wins: 0,
     streak: 0,
     lastKillAt: 0,
     respawnTimer: null,
@@ -520,13 +635,17 @@ function handleMessage(ws, raw) {
 
     removePlayerFromRoom(ws);
     const player = newPlayer(ws, playerId, msg, room.mode === 'teams' ? pickBalancedTeam(room) : null);
-    player.alive = room.status === 'playing';
+    // En medio de una partida contra personas entra sin vida: en eliminación mira como espectador
+    // y juega desde la próxima ronda.
+    player.alive = room.status === 'playing' && MODES[room.mode].kind === 'bots';
     room.players.set(playerId, player);
     ws.data.roomId = room.id;
     send(ws, { type: 'joined', playerId, room: serializeRoom(room) });
     if (room.status === 'playing' && MODES[room.mode].kind === 'bots') {
       send(ws, { type: 'game_started', room: serializeRoom(room) });
       sendBotSync(ws, room);
+    } else if (room.status === 'playing' && MODES[room.mode].rounds) {
+      send(ws, { type: 'game_started', room: serializeRoom(room) });
     }
     broadcast(room, { type: 'room_state', room: serializeRoom(room) });
     return;
@@ -575,6 +694,8 @@ function handleMessage(ws, raw) {
       }
     }
     room.status = 'playing';
+    room.round = MODES[room.mode].rounds ? 1 : 0;
+    room.roundOver = false;
     room.teamScores = { red: 0, blue: 0 };
     clearRoomTimers(room);
     room.totalKills = 0;
@@ -590,6 +711,7 @@ function handleMessage(ws, raw) {
       p.deaths = 0;
       p.score = 0;
       p.down = false;
+      p.wins = 0;
       p.streak = 0;
       p.lastKillAt = 0;
     }
@@ -623,8 +745,11 @@ function handleMessage(ws, raw) {
       p.kills = 0;
       p.deaths = 0;
       p.score = 0;
+      p.wins = 0;
       p.down = false;
     }
+    room.round = 0;
+    room.roundOver = false;
     broadcast(room, { type: 'room_state', room: serializeRoom(room) });
     return;
   }
@@ -702,70 +827,33 @@ function handleMessage(ws, raw) {
     if (room.status !== 'playing' || !player.alive) return;
     const zone = msg.zone === 'head' ? 'head' : 'body';
     const wId = sanitizeWeapon(msg.weaponId || player.weaponId);
-    const dmg = WEAPON_DAMAGE[wId][zone];
     const victim = pickVictim(room, player, msg.detectedColor);
     if (!victim) return;
+    applyPvpDamage(room, player, victim, WEAPON_DAMAGE[wId][zone], zone);
+    return;
+  }
 
-    victim.hp = Math.max(0, victim.hp - dmg);
-    broadcast(room, {
-      type: 'damaged',
-      attackerId: player.id,
-      attackerName: player.name,
-      victimId: victim.id,
-      dmg,
-      zone,
-      hp: victim.hp,
-    });
-
-    if (victim.hp <= 0) {
-      victim.alive = false;
-      victim.deaths++;
-      player.kills++;
-      if (room.mode === 'teams' && player.team) {
-        room.teamScores[player.team] = (room.teamScores[player.team] || 0) + 1;
-      }
-
-      let winner = null;
-      if (room.mode === 'teams') {
-        if (room.teamScores.red >= room.scoreLimit) winner = 'Equipo Rojo';
-        else if (room.teamScores.blue >= room.scoreLimit) winner = 'Equipo Azul';
-      } else if (player.kills >= room.scoreLimit) {
-        winner = player.name;
-      }
-
-      if (winner) {
-        room.status = 'finished';
-        const serialized = serializeRoom(room);
-        broadcast(room, {
-          type: 'killed',
-          killerId: player.id,
-          killerName: player.name,
-          victimId: victim.id,
-          victimName: victim.name,
-          zone,
-          room: serialized,
-        });
-        broadcast(room, { type: 'game_over', winner, room: serialized });
-      } else {
-        const serialized = serializeRoom(room);
-        broadcast(room, {
-          type: 'killed',
-          killerId: player.id,
-          killerName: player.name,
-          victimId: victim.id,
-          victimName: victim.name,
-          zone,
-          room: serialized,
-        });
-        victim.respawnTimer = setTimeout(() => {
-          victim.respawnTimer = null;
-          if (!rooms.has(room.id) || room.status !== 'playing') return;
-          victim.hp = 100;
-          victim.alive = true;
-          broadcast(room, { type: 'respawned', playerId: victim.id, room: serializeRoom(room) });
-        }, 4000);
-      }
+  if (msg.type === 'grenade') {
+    if (MODES[room.mode].kind !== 'pvp' || room.status !== 'playing' || !player.alive) return;
+    const effect = GRENADE_EFFECTS[msg.kind];
+    if (!effect) return;
+    const victim = pickVictim(room, player, msg.detectedColor);
+    if (!victim) return;
+    if (effect.status) {
+      broadcast(room, { type: 'status', kind: effect.status, ms: effect.ms, victimId: victim.id, attackerId: player.id, attackerName: player.name });
     }
+    if (effect.dmg > 0) applyPvpDamage(room, player, victim, effect.dmg, 'body', { grenade: msg.kind });
+    return;
+  }
+
+  // Transmisión para espectadores (WebRTC): el servidor solo reenvía, el video va directo entre celulares
+  if (msg.type === 'rtc') {
+    const target = room.players.get(String(msg.to || ''));
+    if (!target || target.id === player.id) return;
+    let size = 0;
+    try { size = JSON.stringify(msg.data).length; } catch { return; }
+    if (size > 30000) return;
+    send(target.ws, { type: 'rtc', from: player.id, data: msg.data });
   }
 }
 

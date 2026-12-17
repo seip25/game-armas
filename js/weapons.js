@@ -1,26 +1,57 @@
 import * as THREE from 'three';
 import { roundedBox, createEnvTexture, setupRenderer } from './gfx.js';
 
+/**
+ * slot: 'primary' (arma principal) o 'secondary' (secundaria, se cambia con el botón ⇄).
+ * dual: dispara alternando dos armas. scope: tiene mira con zoom.
+ */
 export const WEAPONS = {
-  pistola: {
-    name: 'Pistola', desc: 'Precisa',
-    damage: { body: 34, head: 100 },
-    fireDelay: 0.26, auto: false, mag: 12, reload: 1.1,
-    pellets: 1, spread: 0.003, recoil: 0.05, sound: 'pistol',
-  },
   rifle: {
-    name: 'Rifle', desc: 'Automático',
+    name: 'Rifle', desc: 'Automático', slot: 'primary',
     damage: { body: 20, head: 60 },
     fireDelay: 0.1, auto: true, mag: 30, reload: 1.8,
     pellets: 1, spread: 0.014, recoil: 0.03, sound: 'rifle',
   },
   escopeta: {
-    name: 'Escopeta', desc: 'Corta distancia',
+    name: 'Escopeta', desc: 'Corta distancia', slot: 'primary',
     damage: { body: 15, head: 32 },
     fireDelay: 0.75, auto: false, mag: 6, reload: 2.2,
     pellets: 8, spread: 0.07, recoil: 0.13, sound: 'shotgun',
   },
+  francotirador: {
+    name: 'Francotirador', desc: 'Mira con zoom', slot: 'primary',
+    damage: { body: 85, head: 250 },
+    fireDelay: 1.1, auto: false, mag: 5, reload: 2.4,
+    pellets: 1, spread: 0.0005, recoil: 0.16, sound: 'sniper', scope: true, pierce: 2,
+  },
+  subfusil: {
+    name: 'Subfusil', desc: 'Muy rápido', slot: 'primary',
+    damage: { body: 13, head: 38 },
+    fireDelay: 0.065, auto: true, mag: 40, reload: 1.6,
+    pellets: 1, spread: 0.022, recoil: 0.018, sound: 'smg',
+  },
+  pistola: {
+    name: 'Pistola', desc: 'Precisa', slot: 'secondary',
+    damage: { body: 34, head: 100 },
+    fireDelay: 0.26, auto: false, mag: 12, reload: 1.1,
+    pellets: 1, spread: 0.003, recoil: 0.05, sound: 'pistol',
+  },
+  revolver: {
+    name: 'Revólver', desc: 'Mucho daño', slot: 'secondary',
+    damage: { body: 58, head: 160 },
+    fireDelay: 0.55, auto: false, mag: 6, reload: 2.0,
+    pellets: 1, spread: 0.002, recoil: 0.11, sound: 'revolver',
+  },
+  dobles: {
+    name: 'Doble pistola', desc: 'Una en cada mano', slot: 'secondary',
+    damage: { body: 24, head: 75 },
+    fireDelay: 0.13, auto: false, mag: 24, reload: 1.9,
+    pellets: 1, spread: 0.012, recoil: 0.035, sound: 'pistol', dual: true,
+  },
 };
+
+export const PRIMARY_IDS = Object.keys(WEAPONS).filter(id => WEAPONS[id].slot === 'primary');
+export const SECONDARY_IDS = Object.keys(WEAPONS).filter(id => WEAPONS[id].slot === 'secondary');
 
 const metal = () => new THREE.MeshPhysicalMaterial({ color: 0x262b33, metalness: 0.9, roughness: 0.3, clearcoat: 0.3, fog: false });
 const darkMetal = () => new THREE.MeshPhysicalMaterial({ color: 0x15181d, metalness: 0.85, roughness: 0.4, clearcoat: 0.2, fog: false });
@@ -161,6 +192,113 @@ export function buildWeaponModel(id, withHand = true) {
     muzzle.position.set(0, 0.005, -0.605);
     ejectPort.position.set(0.025, 0.012, -0.06);
     if (withHand) addGlovedHand(g, 0, -0.065, 0.062, -0.3);
+  } else if (id === 'francotirador') {
+    const m = metal(), p = polymer(), d = darkMetal(), ac = accent();
+    // Cajón de mecanismos y culata
+    g.add(rbox(0.04, 0.055, 0.3, m, 0, 0, -0.02, 0.005));
+    g.add(rbox(0.05, 0.07, 0.34, p, 0, -0.03, -0.18, 0.006));
+    g.add(rbox(0.04, 0.085, 0.24, p, 0, -0.03, 0.24, 0.008));
+    g.add(rbox(0.042, 0.03, 0.1, d, 0, 0.0, 0.32, 0.006));
+    // Cañón largo con freno de boca
+    g.add(tube(0.01, 0.46, d, 0, 0.008, -0.55));
+    g.add(tube(0.016, 0.07, d, 0, 0.008, -0.8));
+    for (let i = 0; i < 3; i++) g.add(rbox(0.034, 0.006, 0.006, m, 0, 0.008, -0.78 - i * 0.018, 0.001));
+    // Mira telescópica
+    g.add(rbox(0.016, 0.03, 0.03, d, 0, 0.04, -0.09, 0.002));
+    g.add(rbox(0.016, 0.03, 0.03, d, 0, 0.04, 0.05, 0.002));
+    g.add(tube(0.022, 0.24, d, 0, 0.068, -0.02));
+    g.add(tube(0.03, 0.05, d, 0, 0.068, -0.16));
+    g.add(tube(0.026, 0.04, d, 0, 0.068, 0.11));
+    g.add(new THREE.Mesh(new THREE.CylinderGeometry(0.01, 0.01, 0.04, 10), d)).position.set(0, 0.098, -0.02);
+    const lensMat = new THREE.MeshPhysicalMaterial({ color: 0x3a7ac0, transparent: true, opacity: 0.55, roughness: 0.05, clearcoat: 1, fog: false });
+    const lens = new THREE.Mesh(new THREE.CircleGeometry(0.027, 18), lensMat);
+    lens.position.set(0, 0.068, -0.186);
+    lens.rotation.y = Math.PI;
+    g.add(lens);
+    // Cerrojo
+    const bolt = tube(0.006, 0.05, m, 0.035, 0.015, 0.05);
+    bolt.rotation.set(0, 0, Math.PI / 2);
+    g.add(bolt);
+    g.add(new THREE.Mesh(new THREE.SphereGeometry(0.011, 10, 10), d)).position.set(0.06, 0.015, 0.05);
+    // Cargador y empuñadura
+    g.add(rbox(0.028, 0.06, 0.06, d, 0, -0.065, -0.06, 0.003));
+    const grip = rbox(0.03, 0.09, 0.04, p, 0, -0.08, 0.09, 0.005);
+    grip.rotation.x = -0.35; g.add(grip);
+    g.add(rbox(0.052, 0.004, 0.1, ac, 0, 0.006, -0.25, 0.001));
+
+    muzzle.position.set(0, 0.008, -0.84);
+    ejectPort.position.set(0.025, 0.02, 0.0);
+    if (withHand) addGlovedHand(g, 0, -0.075, 0.09, -0.35);
+  } else if (id === 'subfusil') {
+    const m = metal(), p = polymer(), d = darkMetal(), ac = accent(), gd = greenDot();
+    g.add(rbox(0.042, 0.065, 0.24, p, 0, 0, -0.06, 0.006));
+    g.add(rbox(0.036, 0.02, 0.2, m, 0, 0.04, -0.06, 0.003));
+    // Supresor
+    g.add(tube(0.018, 0.16, d, 0, 0.012, -0.27));
+    for (let i = 0; i < 4; i++) g.add(tube(0.0185, 0.004, m, 0, 0.012, -0.21 - i * 0.035));
+    // Mira holográfica
+    g.add(rbox(0.03, 0.035, 0.04, d, 0, 0.068, -0.05, 0.004));
+    g.add(rbox(0.022, 0.022, 0.003, d, 0, 0.074, -0.07, 0.001));
+    g.add(new THREE.Mesh(new THREE.BoxGeometry(0.004, 0.004, 0.002), gd)).position.set(0, 0.076, -0.071);
+    // Cargador largo y recto
+    g.add(rbox(0.024, 0.17, 0.034, d, 0, -0.11, -0.08, 0.003));
+    const grip = rbox(0.03, 0.085, 0.04, p, 0, -0.065, 0.04, 0.005);
+    grip.rotation.x = -0.3; g.add(grip);
+    // Culata de alambre
+    g.add(tube(0.006, 0.18, m, 0, 0.02, 0.15));
+    g.add(tube(0.006, 0.18, m, 0, -0.03, 0.15));
+    g.add(rbox(0.04, 0.07, 0.012, d, 0, -0.005, 0.24, 0.003));
+    g.add(rbox(0.044, 0.004, 0.08, ac, 0, 0.034, -0.12, 0.001));
+
+    muzzle.position.set(0, 0.012, -0.355);
+    ejectPort.position.set(0.024, 0.02, -0.04);
+    if (withHand) addGlovedHand(g, 0, -0.065, 0.045, -0.3);
+  } else if (id === 'revolver') {
+    const m = metal(), d = darkMetal(), w = wood(), ac = accent();
+    // Armazón
+    g.add(rbox(0.026, 0.05, 0.1, m, 0, 0.004, -0.005, 0.004));
+    // Tambor con estrías
+    slide = new THREE.Group(); // gira al disparar
+    slide.position.set(0, 0.006, -0.005);
+    const cyl = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.026, 0.05, 18), m);
+    cyl.rotation.x = Math.PI / 2;
+    slide.add(cyl);
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2;
+      const fl = new THREE.Mesh(new THREE.CylinderGeometry(0.0055, 0.0055, 0.052, 8), d);
+      fl.rotation.x = Math.PI / 2;
+      fl.position.set(Math.cos(a) * 0.024, Math.sin(a) * 0.024, 0);
+      slide.add(fl);
+    }
+    g.add(slide);
+    // Cañón con nervadura superior
+    g.add(tube(0.011, 0.15, d, 0, 0.018, -0.12));
+    g.add(rbox(0.01, 0.012, 0.15, m, 0, 0.03, -0.12, 0.002));
+    g.add(rbox(0.004, 0.01, 0.008, d, 0, 0.04, -0.19, 0.001));
+    // Martillo, guardamonte y empuñadura de madera
+    const hammer = rbox(0.008, 0.02, 0.012, d, 0, 0.034, 0.05, 0.002);
+    hammer.rotation.x = -0.5; g.add(hammer);
+    g.add(rbox(0.006, 0.028, 0.034, d, 0, -0.03, 0.01, 0.001));
+    const grip = rbox(0.03, 0.095, 0.042, w, 0, -0.05, 0.062, 0.008);
+    grip.rotation.x = -0.35; g.add(grip);
+    g.add(rbox(0.028, 0.004, 0.04, ac, 0, -0.012, 0.04, 0.001));
+
+    muzzle.position.set(0, 0.018, -0.2);
+    ejectPort.position.set(0.02, 0.01, 0.0);
+    if (withHand) addGlovedHand(g, 0, -0.055, 0.062, -0.35);
+  } else if (id === 'dobles') {
+    // Dos pistolas: la derecha en el lugar de siempre y la izquierda espejada
+    const right = buildWeaponModel('pistola', withHand);
+    const left = buildWeaponModel('pistola', withHand);
+    right.group.position.set(0.04, 0, 0);
+    left.group.position.set(-0.46, 0.005, 0.01);
+    left.group.rotation.y = -0.12;
+    g.add(right.group, left.group);
+    g.traverse(o => { if (o.isMesh) { o.renderOrder = 10; o.castShadow = false; } });
+    return {
+      group: g, muzzle: right.muzzle, slide: right.slide, pump: null, ejectPort: right.ejectPort,
+      muzzle2: left.muzzle, slide2: left.slide, ejectPort2: left.ejectPort,
+    };
   } else {
     const m = metal(), w = wood(), d = darkMetal(), ac = accent();
     g.add(rbox(0.046, 0.062, 0.22, m, 0, 0, -0.02, 0.005));

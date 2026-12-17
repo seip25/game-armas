@@ -37,6 +37,8 @@ export class LookController {
     this.dragging = false;
     this.lastX = 0; this.lastY = 0;
     this.moved = 0;
+    this.sensitivity = 1;    // baja con la mira del francotirador
+    this.pointerId = null;   // solo sigue al dedo que empezó a arrastrar (multitáctil)
 
     this._onOrient = (e) => {
       if (e.alpha == null && e.beta == null) return;
@@ -44,15 +46,15 @@ export class LookController {
       this.hasGyro = true;
     };
     this._down = (e) => {
-      this.dragging = true; this.moved = 0;
+      this.dragging = true; this.moved = 0; this.pointerId = e.pointerId;
       this.lastX = e.clientX; this.lastY = e.clientY;
     };
     this._move = (e) => {
-      if (!this.dragging || !this.enabled) return;
+      if (!this.dragging || !this.enabled || e.pointerId !== this.pointerId) return;
       const dx = e.clientX - this.lastX, dy = e.clientY - this.lastY;
       this.lastX = e.clientX; this.lastY = e.clientY;
       this.moved += Math.abs(dx) + Math.abs(dy);
-      const k = 0.005;
+      const k = 0.005 * this.sensitivity;
       if (this.hasGyro) {
         this.yawOffset += dx * k;
       } else {
@@ -60,7 +62,7 @@ export class LookController {
         this.pitch = THREE.MathUtils.clamp(this.pitch + dy * k, -1.3, 1.3);
       }
     };
-    this._up = () => { this.dragging = false; };
+    this._up = (e) => { if (e.pointerId === this.pointerId) this.dragging = false; };
   }
 
   start() {

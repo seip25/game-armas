@@ -71,7 +71,12 @@ h2 { font-size: 13px; letter-spacing: 2px; text-transform: uppercase; color: var
 .sub { color: var(--muted); margin: 4px 0 0; }
 .hint { color: var(--muted); font-size: 12px; margin: 12px 0 0; text-align: center; }
 
-.weapon-list { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.weapon-list { display: block; }
+.weapon-list .slot-label { font-size: 11px; letter-spacing: 2px; color: var(--muted); text-transform: uppercase; margin: 6px 2px 4px; }
+.weapon-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.weapon-row.sec { grid-template-columns: repeat(3, 1fr); }
+.weapon-row .weapon b { font-size: 12px; }
+.weapon-row .weapon canvas { height: 52px; }
 .weapon {
   border: 2px solid #263346; background: rgba(18, 26, 36, 0.85); color: var(--text);
   border-radius: 12px; padding: 10px 6px; cursor: pointer; text-align: center;
@@ -460,3 +465,79 @@ body.low-hp #damage-vignette {
 .rank-list li { display: flex; justify-content: space-between; padding: 4px 8px; border-radius: 6px; }
 .rank-list li:first-child { background: rgba(255, 210, 63, .15); color: var(--accent-2); font-weight: 700; }
 .rank-list li.me { outline: 1px solid rgba(255,255,255,.3); }
+
+
+/* ---------------------------------------------------------------- Cambio de arma, mira y granadas */
+.round-btn.small { width: 52px; height: 52px; font-size: 18px; }
+#swap-btn { display: flex; flex-direction: column; gap: 1px; }
+#swap-btn .swap-ico { font-size: 18px; line-height: 1; }
+#swap-btn small { font-size: 8px; letter-spacing: .5px; text-transform: uppercase; color: var(--muted); max-width: 48px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#scope-btn.on { border-color: var(--accent-2); color: var(--accent-2); box-shadow: 0 0 14px rgba(255,210,63,.55); }
+
+.grenade-wrap { position: relative; }
+.round-btn.grenade { touch-action: none; color: var(--gcolor, var(--accent-2)); border-color: var(--gcolor, rgba(255,210,63,.6)); }
+#grenade-types {
+  position: absolute; bottom: calc(100% + 8px); left: 50%; transform: translateX(-50%);
+  display: flex; flex-direction: column; gap: 6px; align-items: center;
+}
+#grenade-types button {
+  position: relative; width: 38px; height: 38px; border-radius: 50%;
+  border: 2px solid var(--gcolor); background: rgba(10,14,20,.6);
+  color: var(--gcolor); font: 700 10px/1 inherit; cursor: pointer; padding: 0;
+  display: grid; place-items: center; touch-action: manipulation;
+}
+#grenade-types button i { width: 14px; height: 14px; border-radius: 50%; background: var(--gcolor); box-shadow: 0 0 8px var(--gcolor); }
+#grenade-types button b {
+  position: absolute; right: -6px; top: -6px; min-width: 16px; height: 16px; border-radius: 8px;
+  background: #0b0f14; color: #fff; font-size: 10px; line-height: 16px; text-align: center; border: 1px solid var(--gcolor);
+}
+#grenade-types button.sel { box-shadow: 0 0 12px var(--gcolor); transform: scale(1.08); }
+#grenade-types button.none { opacity: .3; }
+
+#grenade-ghost {
+  position: fixed; left: 0; top: 0; width: 34px; height: 34px; margin: -17px 0 0 -17px;
+  border-radius: 50%; background: radial-gradient(circle, #fff 0 20%, var(--gcolor, #ffd23f) 45%, transparent 72%);
+  pointer-events: none; display: none; z-index: 30;
+}
+#grenade-ghost.on { display: block; }
+
+#scope-overlay {
+  position: absolute; inset: 0; pointer-events: none;
+  background: radial-gradient(circle at 50% 50%, transparent 0 34vmin, rgba(0,0,0,.92) 35vmin);
+}
+#scope-overlay::before, #scope-overlay::after {
+  content: ''; position: absolute; background: rgba(0,0,0,.85);
+}
+#scope-overlay::before { left: 50%; top: calc(50% - 34vmin); width: 2px; height: 68vmin; margin-left: -1px; }
+#scope-overlay::after { top: 50%; left: calc(50% - 34vmin); height: 2px; width: 68vmin; margin-top: -1px; }
+body.scoped #crosshair { display: none; }
+body.scoped #camera-feed, body.scoped #pose-overlay { transform: scale(var(--zoom, 3)); }
+
+#blind, #frost { position: absolute; inset: 0; pointer-events: none; opacity: 0; }
+#blind { background: #fff; }
+#frost {
+  background:
+    radial-gradient(circle at 50% 50%, transparent 30%, rgba(170, 225, 255, .55) 75%),
+    repeating-linear-gradient(35deg, rgba(255,255,255,.08) 0 2px, transparent 2px 9px);
+  box-shadow: inset 0 0 80px rgba(200, 240, 255, .8);
+}
+
+/* ---------------------------------------------------------------- Espectador */
+#spectate { position: absolute; inset: 0; background: #05070a; z-index: 5; }
+#spec-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.spec-cross { position: absolute; left: 50%; top: 50%; width: 22px; height: 22px; margin: -11px 0 0 -11px; border: 2px solid rgba(255,255,255,.85); border-radius: 50%; }
+.spec-top {
+  position: absolute; left: 50%; bottom: calc(96px + env(safe-area-inset-bottom)); transform: translateX(-50%);
+  background: rgba(10,14,20,.72); border: 1px solid rgba(255,255,255,.14); border-radius: 10px;
+  padding: 6px 14px; text-align: center; font-size: 13px; white-space: nowrap;
+}
+.spec-label { font-size: 10px; letter-spacing: 3px; color: var(--accent-2); font-weight: 900; }
+.spec-status { font-size: 11px; color: var(--muted); }
+.spec-status:empty { display: none; }
+.spec-nav { position: absolute; left: 0; right: 0; bottom: calc(30px + env(safe-area-inset-bottom)); display: flex; justify-content: center; gap: 30px; }
+body.spectating .bottom-bar, body.spectating #crosshair, body.spectating #grenade-types { visibility: hidden; }
+body.spectating #coop-board { z-index: 6; }
+body.spectating #hud .top-bar { z-index: 7; }
+/* La mira oscurece la escena pero no los controles */
+#scope-overlay { z-index: 1; }
+#hud .top-bar, #hud .bottom-bar { z-index: 2; }

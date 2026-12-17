@@ -30,7 +30,7 @@
         <button type="button" class="tab" data-tab="online">Online (personas)</button>
       </div>
 
-      <h2>Elegí tu arma</h2>
+      <h2>Elegí tus armas</h2>
       <div id="weapon-list" class="weapon-list"></div>
 
       <h2>Enemigos</h2>
@@ -75,6 +75,7 @@
               <option value="1v1">1 vs 1 (a 5)</option>
               <option value="teams">Equipos (a 10)</option>
               <option value="ffa">Todos vs todos (a 8)</option>
+              <option value="elim">Eliminación: último en pie (a 3 rondas)</option>
             </optgroup>
             <optgroup label="Contra bots (cada uno en su lugar)">
               <option value="race">Carrera: quién mata más</option>
@@ -165,6 +166,23 @@
     <div id="heal-flash"></div>
     <div id="indicators"></div>
     <div id="floaters"></div>
+    <div id="scope-overlay" hidden></div>
+    <div id="blind"></div>
+    <div id="frost"></div>
+    <div id="grenade-ghost"></div>
+    <div id="spectate" hidden>
+      <video id="spec-video" playsinline autoplay muted></video>
+      <div class="spec-cross"></div>
+      <div class="spec-top">
+        <div class="spec-label">ESPECTADOR</div>
+        <div class="spec-name">Mirando a <b id="spec-name">—</b></div>
+        <div id="spec-status" class="spec-status"></div>
+      </div>
+      <div class="spec-nav">
+        <button id="spec-prev" class="round-btn small" aria-label="Anterior">◀</button>
+        <button id="spec-next" class="round-btn small" aria-label="Siguiente">▶</button>
+      </div>
+    </div>
 
     <div class="bottom-bar">
       <div class="ammo glass">
@@ -172,7 +190,13 @@
         <div class="ammo-nums"><b id="ammo-value">12</b> / <span id="mag-value">12</span></div>
         <div id="ammo-pips"></div>
       </div>
-      <button id="grenade-btn" class="round-btn grenade" aria-label="Granada">
+      <button id="swap-btn" class="round-btn small" aria-label="Cambiar de arma"><span class="swap-ico">⇄</span><small id="swap-name">Pistola</small></button>
+      <button id="scope-btn" class="round-btn small" aria-label="Mira con zoom" hidden>
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8"/><path d="M12 2v6M12 16v6M2 12h6M16 12h6"/></svg>
+      </button>
+      <div class="grenade-wrap">
+      <div id="grenade-types"></div>
+      <button id="grenade-btn" class="round-btn grenade" aria-label="Granada: tocá y soltá, o arrastrá hasta donde la quieras tirar">
         <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M10 4h4v3h-4z"/>
           <path d="M14 5l3 2v3"/>
@@ -182,6 +206,7 @@
         </svg>
         <span id="grenade-count">1</span>
       </button>
+      </div>
       <button id="reload-btn" class="round-btn" aria-label="Recargar">↻</button>
       <button id="fire-btn" class="round-btn fire">FUEGO</button>
     </div>

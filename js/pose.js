@@ -166,6 +166,33 @@ export class PoseDetector {
     return { hit: false };
   }
 
+  /**
+   * Persona cuyo cuerpo (ampliado en `pad`) contiene el punto (x, y) de la pantalla, en 0..1.
+   * Sirve para las granadas en el modo online contra personas.
+   */
+  personAt(videoEl, x, y, pad = 0.1) {
+    if (!this.poses.length || !videoEl || videoEl.readyState < 2) return null;
+    const m = this._coverMetrics(videoEl);
+    for (const lm of this.poses) {
+      const idx = [0, 11, 12, 23, 24, 25, 26];
+      let minX = 1, maxX = 0, minY = 1, maxY = 0, n = 0;
+      for (const i of idx) {
+        if (!lm[i]) continue;
+        const p = this._toScreen(lm[i], m);
+        n++;
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.y > maxY) maxY = p.y;
+      }
+      if (n < 3) continue;
+      if (x >= minX - pad && x <= maxX + pad && y >= minY - pad && y <= maxY + pad * 1.6) {
+        return { color: this.sampleShirtColor(videoEl, lm) };
+      }
+    }
+    return null;
+  }
+
   /** Dibuja un marco táctico sutil sobre cada persona detectada. */
   drawOverlay(ctx, videoEl, w, h) {
     ctx.clearRect(0, 0, w, h);

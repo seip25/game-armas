@@ -75,6 +75,16 @@ export class OnlineClient {
         } else if (msg.type === 'coop_update') {
           this.room = msg.room;
           this.cb.onCoopUpdate?.(msg);
+        } else if (msg.type === 'round_over') {
+          this.room = msg.room;
+          this.cb.onRoundOver?.(msg);
+        } else if (msg.type === 'round_start') {
+          this.room = msg.room;
+          this.cb.onRoundStart?.(msg);
+        } else if (msg.type === 'status') {
+          this.cb.onStatus?.(msg);
+        } else if (msg.type === 'rtc') {
+          this.cb.onRtc?.(msg.from, msg.data);
         } else if (msg.type === 'bot_spawn') {
           this.cb.onBotSpawn?.(msg.bot);
         } else if (msg.type === 'bot_hp') {
@@ -179,6 +189,16 @@ export class OnlineClient {
   /** Daño a un enemigo compartido. El servidor decide si muere y para quién es la baja. */
   sendBotHit(id, dmg, head, boom) {
     this.send({ type: 'bot_hit', id, dmg, head, boom });
+  }
+
+  /** Granada online contra personas: el color de remera ayuda a saber a quién le cayó. */
+  sendGrenade(kind, detectedColor) {
+    this.send({ type: 'grenade', kind, detectedColor });
+  }
+
+  /** Mensajes de WebRTC (transmisión para espectadores) reenviados por el servidor. */
+  sendRtc(to, data) {
+    this.send({ type: 'rtc', to, data });
   }
 
   sendDown() {

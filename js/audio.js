@@ -55,6 +55,24 @@ export const sfx = {
   pistol() { noiseBurst({ dur: 0.18, freq: 2200, gain: 0.9 }); tone({ freq: 160, to: 45, dur: 0.12, gain: 0.8 }); },
   rifle() { noiseBurst({ dur: 0.12, freq: 3000, gain: 0.7 }); tone({ freq: 220, to: 60, dur: 0.08, gain: 0.6 }); },
   shotgun() { noiseBurst({ dur: 0.35, freq: 1200, gain: 1.0 }); tone({ freq: 110, to: 35, dur: 0.25, gain: 1.0 }); },
+  sniper() {
+    noiseBurst({ dur: 0.5, freq: 1600, gain: 1.0 }); tone({ freq: 140, to: 30, dur: 0.4, gain: 1.0 });
+    tone({ freq: 900, to: 600, dur: 0.05, gain: 0.2, type: 'square', delay: 0.55 });
+    tone({ freq: 600, to: 900, dur: 0.05, gain: 0.2, type: 'square', delay: 0.75 });
+  },
+  smg() { noiseBurst({ dur: 0.07, freq: 2600, gain: 0.45, type: 'bandpass', q: 1.2 }); tone({ freq: 260, to: 90, dur: 0.05, gain: 0.35 }); },
+  revolver() { noiseBurst({ dur: 0.28, freq: 1800, gain: 1.0 }); tone({ freq: 130, to: 38, dur: 0.2, gain: 0.95 }); },
+  swap() { tone({ freq: 500, to: 800, dur: 0.05, gain: 0.18, type: 'square' }); tone({ freq: 900, to: 700, dur: 0.04, gain: 0.15, type: 'square', delay: 0.12 }); },
+  zoom() { tone({ freq: 1200, to: 1500, dur: 0.06, gain: 0.08, type: 'sine' }); },
+  flashbang() {
+    noiseBurst({ dur: 0.25, freq: 5000, gain: 0.9, type: 'highpass' });
+    tone({ freq: 3800, to: 3600, dur: 2.2, gain: 0.07, type: 'sine', delay: 0.05 });
+  },
+  freeze() {
+    noiseBurst({ dur: 0.5, freq: 4200, gain: 0.5, type: 'bandpass', q: 3 });
+    for (let i = 0; i < 4; i++) tone({ freq: 2400 + i * 400, to: 2600 + i * 300, dur: 0.08, gain: 0.08, type: 'triangle', delay: i * 0.06 });
+  },
+  fireWhoosh() { noiseBurst({ dur: 0.7, freq: 700, gain: 0.8 }); tone({ freq: 90, to: 50, dur: 0.5, gain: 0.5 }); },
   empty() { tone({ freq: 1800, to: 1200, dur: 0.03, gain: 0.3, type: 'square' }); },
   reload() {
     tone({ freq: 900, to: 500, dur: 0.05, gain: 0.25, type: 'square' });

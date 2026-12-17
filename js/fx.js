@@ -91,6 +91,14 @@ const tmpVel = { x: 0, y: 0, z: 0 };
  * cantidad de luces de la escena obliga a three.js a recompilar TODOS los shaders, y eso era
  * el micro corte al matar o al explotar algo.
  */
+const PALETTES = {
+  fire: { c1: 0xffe070, c2: 0xff7720, fire1: 0xffbb33, fire2: 0xff3b10, smokeC: 0x3a3a3a, flash: 0xffcc70, light: 0xff9030, ring: 0xffaa44, scorch: true },
+  acid: { c1: 0xb8ff40, c2: 0x40c020, fire1: 0x9cff30, fire2: 0x2f8a10, smokeC: 0x3a4a22, flash: 0xc8ff70, light: 0x9cff40, ring: 0x9cff40, scorch: true },
+  flash: { c1: 0xffffff, c2: 0xd8ecff, fire1: 0xffffff, fire2: 0xe6f0ff, smokeC: 0xb8b8b8, smokeAlpha: 0.35, flash: 0xffffff, light: 0xffffff, ring: 0xffffff, scorch: false },
+  ice: { c1: 0xe8fbff, c2: 0x6fd6ff, fire1: 0xbff0ff, fire2: 0x4aa8ff, smokeC: 0xd8f4ff, smokeAlpha: 0.45, flash: 0xbff0ff, light: 0x7fd8ff, ring: 0x9fe8ff, scorch: false },
+  napalm: { c1: 0xffd060, c2: 0xff5a10, fire1: 0xffa020, fire2: 0xff2a00, smokeC: 0x2a2420, flash: 0xffb050, light: 0xff7020, ring: 0xff7a2a, scorch: true },
+};
+
 export class FX {
   constructor(scene, pixelRatio = 1) {
     this.scene = scene;
@@ -347,17 +355,12 @@ export class FX {
   }
 
   explosion(pos, radius = 3.5, floorY = 0, palette = 'fire') {
-    const acid = palette === 'acid';
-    const c1 = acid ? 0xb8ff40 : 0xffe070;
-    const c2 = acid ? 0x40c020 : 0xff7720;
-    const fire1 = acid ? 0x9cff30 : 0xffbb33;
-    const fire2 = acid ? 0x2f8a10 : 0xff3b10;
-    const smokeC = acid ? 0x3a4a22 : 0x3a3a3a;
-
+    const P = PALETTES[palette] || PALETTES.fire;
+    const { c1, c2, fire1, fire2, smokeC } = P;
     tmpV.copy(pos); tmpV.y += 0.2;
-    this._sprite(tmpV, acid ? 0xc8ff70 : 0xffcc70, radius * 1.6, 0.35, 'expFlash');
+    this._sprite(tmpV, P.flash, radius * (palette === 'flash' ? 2.6 : 1.6), palette === 'flash' ? 0.5 : 0.35, 'expFlash');
     tmpV.y += 0.2;
-    this.flashLight(tmpV, acid ? 0x9cff40 : 0xff9030, 40, radius * 4, 0.4);
+    this.flashLight(tmpV, P.light, palette === 'flash' ? 90 : 40, radius * 4, palette === 'flash' ? 0.6 : 0.4);
 
     for (let i = 0; i < 40; i++) {
       const th = Math.random() * Math.PI * 2;
@@ -377,16 +380,26 @@ export class FX {
       const sp = Math.random() * 2.0;
       tmpP.x = pos.x + (Math.random() - 0.5) * 0.6; tmpP.y = pos.y + 0.2; tmpP.z = pos.z + (Math.random() - 0.5) * 0.6;
       tmpVel.x = Math.cos(th) * sp; tmpVel.y = 1.0 + Math.random() * 1.2; tmpVel.z = Math.sin(th) * sp;
-      this.smoke.emit({ pos: tmpP, vel: tmpVel, color: smokeC, size: 0.5, sizeEnd: 2.2, life: 1.2 + Math.random() * 1.0, drag: 1.2, alphaStart: 0.55 });
+      this.smoke.emit({ pos: tmpP, vel: tmpVel, color: smokeC, size: 0.5, sizeEnd: 2.2, life: 1.2 + Math.random() * 1.0, drag: 1.2, alphaStart: P.smokeAlpha ?? 0.55 });
+    }
+    if (palette === 'ice') {
+      // Esquirlas de hielo que caen
+      for (let i = 0; i < 30; i++) {
+        const th = Math.random() * Math.PI * 2;
+        const sp = 1.5 + Math.random() * 4;
+        tmpVel.x = Math.cos(th) * sp; tmpVel.y = 2 + Math.random() * 4; tmpVel.z = Math.sin(th) * sp;
+        this.smoke.emit({ pos, vel: tmpVel, color: Math.random() < 0.5 ? 0xe8fbff : 0x9fe4ff, size: 0.06, sizeEnd: 0.03, life: 0.7 + Math.random() * 0.5, gravity: 9.8, alphaStart: 1 });
+      }
     }
 
     const ring = this._acquire('ring');
-    ring.material.color.setHex(acid ? 0x9cff40 : 0xffaa44);
+    ring.material.color.setHex(P.ring);
     ring.material.opacity = 0.85;
     ring.position.set(pos.x, floorY + 0.03, pos.z);
     ring.scale.setScalar(0.1);
     this._track(ring, { life: 0.35, max: 0.35, kind: 'ring', radius });
 
+    if (!P.scorch) return;
     const scorch = this._acquire('scorch');
     scorch.material.opacity = 0.6;
     scorch.position.set(pos.x, floorY + 0.012, pos.z);
@@ -445,6 +458,23 @@ export class FX {
       tmpP.x = pos.x + (Math.random() - 0.5) * 0.5; tmpP.y = pos.y + Math.random() * height; tmpP.z = pos.z + (Math.random() - 0.5) * 0.5;
       tmpVel.x = (Math.random() - 0.5) * 2; tmpVel.y = Math.random() * 2; tmpVel.z = (Math.random() - 0.5) * 2;
       this.sparks.emit({ pos: tmpP, vel: tmpVel, color, size: 0.05, sizeEnd: 0, life: 0.4 + Math.random() * 0.3 });
+    }
+  }
+
+  /** Fuego en el piso (granada incendiaria). Se llama cada cuadro mientras dura. */
+  flames(pos, radius, dt) {
+    this._flameAcc = (this._flameAcc || 0) + dt * radius * 26;
+    while (this._flameAcc >= 1) {
+      this._flameAcc -= 1;
+      const a = Math.random() * Math.PI * 2;
+      const r = Math.sqrt(Math.random()) * radius;
+      tmpP.x = pos.x + Math.cos(a) * r; tmpP.y = pos.y + 0.05; tmpP.z = pos.z + Math.sin(a) * r;
+      tmpVel.x = (Math.random() - 0.5) * 0.4; tmpVel.y = 0.9 + Math.random() * 1.4; tmpVel.z = (Math.random() - 0.5) * 0.4;
+      this.sparks.emit({ pos: tmpP, vel: tmpVel, color: Math.random() < 0.5 ? 0xffb030 : 0xff4a10, size: 0.22, sizeEnd: 0.02, life: 0.45 + Math.random() * 0.35, drag: 1.2, alphaStart: 0.9 });
+      if (Math.random() < 0.18) {
+        tmpVel.y = 0.8 + Math.random();
+        this.smoke.emit({ pos: tmpP, vel: tmpVel, color: 0x2a2420, size: 0.25, sizeEnd: 0.9, life: 1.0 + Math.random() * 0.6, drag: 0.8, alphaStart: 0.35 });
+      }
     }
   }
 
