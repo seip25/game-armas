@@ -85,6 +85,15 @@ const BOT_THEMES = {
 
 const BOT_TICK_MS = 250;
 const BOT_MAX_ALIVE = 14;
+
+// Ritmo de aparición de enemigos comunes (carrera y horda).
+// Espera base entre uno y otro: 1,2 a 2,1 s con un jugador.
+const BOT_SPAWN_MIN_MS = 1200;
+const BOT_SPAWN_RAND_MS = 900;
+// Cuantos más jugadores, más fácil: la espera se acorta de a poco (índice = cantidad de jugadores).
+const BOT_SPAWN_DELAY_BY_PLAYERS = [1, 1, 0.85, 0.72, 0.62, 0.55];
+// Y entran algunos más a la vez: +30 % por cada jugador extra.
+const BOT_ALIVE_PER_EXTRA_PLAYER = 0.3;
 const BOT_COUNTDOWN_MS = 3000;
 // Un zombi en el piso tarda 3,2 s + 0,9 s en levantarse en el celular. El servidor espera un poco
 // más: así un disparo que en tu pantalla todavía lo remata también lo remata acá.
@@ -441,13 +450,15 @@ function tickBots(room, now) {
   }
 
   // Enemigos comunes: más jugadores, más enemigos a la vez
-  const factor = 1 + 0.5 * (activePlayers(room) - 1);
+  const players = activePlayers(room);
+  const aliveFactor = 1 + BOT_ALIVE_PER_EXTRA_PLAYER * (players - 1);
+  const delayFactor = BOT_SPAWN_DELAY_BY_PLAYERS[Math.min(players, BOT_SPAWN_DELAY_BY_PLAYERS.length - 1)];
   const swarm = BOT_THEMES[room.theme]?.swarm ?? 1;
-  const maxAlive = Math.min(BOT_MAX_ALIVE, Math.round(Math.min(3 + Math.floor(progress * 4), 7) * swarm * factor));
+  const maxAlive = Math.min(BOT_MAX_ALIVE, Math.round(Math.min(3 + Math.floor(progress * 4), 7) * swarm * aliveFactor));
   if (room.bots.size >= maxAlive || budget() <= 0 || now < room.botNextSpawnAt) return;
   const aliveTypes = Array.from(room.bots.values(), (b) => b.type);
   spawnBot(room, pickBotType(room.theme, wave, aliveTypes), wave);
-  room.botNextSpawnAt = now + ((700 + Math.random() * 900) / swarm) / factor;
+  room.botNextSpawnAt = now + ((BOT_SPAWN_MIN_MS + Math.random() * BOT_SPAWN_RAND_MS) / swarm) * delayFactor;
 }
 
 function streakMult(streak) {
