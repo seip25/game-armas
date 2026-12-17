@@ -178,8 +178,8 @@ export class OnlineClient {
     }
   }
 
-  createRoom({ name, mode, password, weaponId, shirtColor, theme, duration, hordeSize }) {
-    this.send({ type: 'create', name, mode, password, weaponId, shirtColor, theme, duration, hordeSize });
+  createRoom({ name, mode, password, weaponId, shirtColor, theme, duration, hordeSize, difficulty }) {
+    this.send({ type: 'create', name, mode, password, weaponId, shirtColor, theme, duration, hordeSize, difficulty });
   }
 
   setRoomSettings(settings) {

@@ -41,6 +41,7 @@ const ui = {
   createBotsRow: $('create-bots-row'), createExtra: $('create-extra'), createBotsHint: $('create-bots-hint'),
   lobbySettings: $('lobby-settings'), lobbyTheme: $('lobby-theme'), lobbyExtra: $('lobby-extra'),
   coopBoard: $('coop-board'), goRank: $('go-rank'),
+  diffList: $('diff-list'), diffDesc: $('diff-desc'), lobbyDiff: $('lobby-diff'),
   swap: $('swap-btn'), swapName: $('swap-name'), scopeBtn: $('scope-btn'), scopeOverlay: $('scope-overlay'),
   grenadeTypes: $('grenade-types'), grenadeGhost: $('grenade-ghost'), blind: $('blind'), frost: $('frost'),
   spectate: $('spectate'), specVideo: $('spec-video'), specName: $('spec-name'), specStatus: $('spec-status'),
@@ -155,6 +156,7 @@ const state = {
   primaryId: WEAPONS[localStorage.getItem('ga_primary')]?.slot === 'primary' ? localStorage.getItem('ga_primary') : 'rifle',
   secondaryId: WEAPONS[localStorage.getItem('ga_secondary')]?.slot === 'secondary' ? localStorage.getItem('ga_secondary') : 'pistola',
   ammoBy: {},             // balas que quedaron en cada arma al cambiar
+  holsterAt: 0,           // cuándo se guardó la otra arma (se recarga sola a los 3 s)
   scoped: false,
   running: false,
   phase: 'idle',          // idle | scan | play | over
@@ -331,6 +333,39 @@ for (const [key, th] of Object.entries(THEMES)) {
 }
 selectTheme(state.theme);
 
+// ---- Dificultad (offline y salas contra bots; en la sala la elige el anfitrión)
+// En las salas, cuántos aparecen y qué tan seguido lo controla el servidor (BOT_DIFFICULTY).
+const DIFFICULTIES = {
+  facil: { name: 'Fácil', desc: 'Menos enemigos a la vez, salen más despacio y pegan menos', dmg: 0.65, aim: 1.25, spawn: 1.35, alive: 0.75 },
+  normal: { name: 'Normal', desc: 'El equilibrio de siempre', dmg: 1, aim: 1, spawn: 1, alive: 1 },
+  dificil: { name: 'Difícil', desc: 'Más enemigos, salen más seguido, apuntan más rápido y pegan más fuerte', dmg: 1.35, aim: 0.8, spawn: 0.75, alive: 1.25 },
+};
+state.difficulty = DIFFICULTIES[localStorage.getItem('ga_diff')] ? localStorage.getItem('ga_diff') : 'normal';
+/** Dificultad en juego: la de la sala si es online contra bots, si no la del menú. */
+function currentDifficulty() {
+  const key = state.coop ? online.room?.difficulty : state.difficulty;
+  return DIFFICULTIES[key] || DIFFICULTIES.normal;
+}
+function selectDifficulty(key) {
+  if (!DIFFICULTIES[key]) return;
+  state.difficulty = key;
+  localStorage.setItem('ga_diff', key);
+  ui.diffList.querySelectorAll('.chip').forEach(b => b.classList.toggle('selected', b.dataset.diff === key));
+  ui.diffDesc.textContent = DIFFICULTIES[key].desc;
+}
+for (const [key, d] of Object.entries(DIFFICULTIES)) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'chip';
+  b.dataset.diff = key;
+  b.textContent = d.name;
+  b.addEventListener('click', () => selectDifficulty(key));
+  ui.diffList.append(b);
+}
+selectDifficulty(state.difficulty);
+ui.lobbyDiff.innerHTML = Object.entries(DIFFICULTIES).map(([k, d]) => `<option value="${k}">${d.name}</option>`).join('');
+ui.lobbyDiff.addEventListener('change', () => online.setRoomSettings({ difficulty: ui.lobbyDiff.value }));
+
 // ---- Opciones de los modos contra bots (crear sala y lobby)
 const DURATION_OPTS = [[60, '1 minuto'], [120, '2 minutos'], [180, '3 minutos']];
 const HORDE_OPTS = [[30, '30 enemigos'], [50, '50 enemigos'], [100, '100 enemigos'], [150, '150 enemigos']];
@@ -427,6 +462,7 @@ ui.createRoomBtn.addEventListener('click', () => {
       theme: state.theme,
       duration: mode === 'race' ? Number(ui.createExtra.value) : undefined,
       hordeSize: mode === 'horde' ? Number(ui.createExtra.value) : undefined,
+      difficulty: state.difficulty,
     });
   });
 });
@@ -516,8 +552,9 @@ function renderLobby(room, myId) {
   ui.lobbyCode.textContent = room.id;
   const bots = room.kind === 'bots';
   const themeName = THEMES[room.theme]?.name || room.theme;
-  const goal = room.mode === 'race' ? `${Math.round(room.duration / 60)} min · ${themeName}`
-    : room.mode === 'horde' ? `${room.hordeSize} enemigos · ${themeName}`
+  const diffName = DIFFICULTIES[room.difficulty]?.name || 'Normal';
+  const goal = room.mode === 'race' ? `${Math.round(room.duration / 60)} min · ${themeName} · ${diffName}`
+    : room.mode === 'horde' ? `${room.hordeSize} enemigos · ${themeName} · ${diffName}`
       : room.mode === 'elim' ? `Gana quien sume ${room.scoreLimit} rondas`
         : `Meta ${room.scoreLimit} bajas`;
   ui.lobbyMode.textContent = `${MODE_LABELS[room.mode] || room.mode} · ${goal}${room.hasPassword ? ' · Con clave' : ''}`;
@@ -526,6 +563,7 @@ function renderLobby(room, myId) {
   ui.lobbySettings.hidden = !(bots && isHostNow);
   if (bots && isHostNow) {
     ui.lobbyTheme.value = room.theme;
+    ui.lobbyDiff.value = DIFFICULTIES[room.difficulty] ? room.difficulty : 'normal';
     fillExtra(ui.lobbyExtra, room.mode, room.mode === 'race' ? room.duration : room.hordeSize);
   }
 
@@ -1017,6 +1055,7 @@ function equipWeapon(id) {
 function resetLoadout() {
   setScope(false);
   state.ammoBy = {};
+  state.holsterAt = 0;
   weapon = disposeWeaponKeepNothing();
   equipWeapon(state.primaryId);
 }
@@ -1037,6 +1076,7 @@ function swapWeapon() {
   setScope(false);
   state.reloading = 0;
   equipWeapon(next);
+  state.holsterAt = performance.now();
   state.cooldown = Math.max(state.cooldown, 0.3);
   state.swapLock = 0.35;
   recoil.reloadDip = 1; // baja y vuelve a subir: animación de cambio
@@ -1045,6 +1085,24 @@ function swapWeapon() {
 }
 
 const SCOPE_FOV = 22;
+/** El arma guardada se recarga sola a los 3 segundos (por ejemplo, el rifle mientras usás el revólver). */
+const HOLSTER_RELOAD_MS = 3000;
+function updateHolsterReload() {
+  if (!weapon || !state.holsterAt) return;
+  const other = weapon.id === state.primaryId ? state.secondaryId : state.primaryId;
+  const mag = WEAPONS[other]?.mag;
+  if (!mag || (state.ammoBy[other] ?? mag) >= mag) return;
+  if (performance.now() - state.holsterAt < HOLSTER_RELOAD_MS) return;
+  state.ammoBy[other] = mag;
+  const r = ui.swap.getBoundingClientRect();
+  flashText(r.left + r.width / 2, r.top - 14, `${WEAPONS[other].name.toUpperCase()} CARGADO`, 'heal');
+  ui.swap.animate?.([
+    { boxShadow: '0 0 0 0 rgba(80,255,140,.9)', borderColor: '#4cff88' },
+    { boxShadow: '0 0 0 14px rgba(80,255,140,0)', borderColor: 'rgba(255,255,255,.45)' },
+  ], { duration: 700, easing: 'ease-out' });
+  sfx.reload();
+}
+
 function setScope(on) {
   on = !!on && !!weapon?.stats.scope && state.phase === 'play' && !renderer.xr.isPresenting;
   if (state.scoped === on) return;
@@ -1168,6 +1226,7 @@ function spawnEnemy(typeOverride = null, bossOverride = false, nearPos = null) {
     }
   }
   const cfg = ENEMY_TYPES[type] || ENEMY_TYPES.zombi;
+  const diff = currentDifficulty();
 
   let pos;
   if (nearPos) {
@@ -1183,8 +1242,8 @@ function spawnEnemy(typeOverride = null, bossOverride = false, nearPos = null) {
     stopDist: ar ? 1.8 + Math.random() * 1.2 : 3.5 + Math.random() * 2,
     meleeDist: ar ? 0.9 : 1.5,
     speed: (ar ? 0.45 : 0.8) + n * 0.04,
-    damage: 8 + Math.min(n, 10),
-    aimTime: Math.max(0.75, 1.5 - n * 0.07),
+    damage: (8 + Math.min(n, 10)) * diff.dmg,
+    aimTime: Math.max(0.75, 1.5 - n * 0.07) * diff.aim,
   });
   state.enemies.push(enemy);
   fx.spawnEffect(cfg.spawn, pos, cfg.model === 'vampire' || cfg.model === 'bat' ? 0x4a0a14 : cfg.emissive, cfg.scale);
@@ -1241,11 +1300,12 @@ function updateWaves(dt) {
   const swarm = THEMES[state.theme]?.swarm ?? 1;
   if (state.spawnQueue > 0) {
     state.spawnTimer -= dt;
-    const maxAlive = Math.round(Math.min(2 + Math.floor(state.wave / 2), 5) * swarm);
+    const diff = currentDifficulty();
+    const maxAlive = Math.max(2, Math.round(Math.min(2 + Math.floor(state.wave / 2), 5) * swarm * diff.alive));
     if (state.spawnTimer <= 0 && alive < maxAlive) {
       spawnEnemy();
       state.spawnQueue--;
-      state.spawnTimer = (1.2 + Math.random() * 1.2) / swarm;
+      state.spawnTimer = ((1.2 + Math.random() * 1.2) / swarm) * diff.spawn;
     }
   } else if (alive === 0) {
     state.waveDelay -= dt;
@@ -2488,6 +2548,7 @@ function loop(time, frame) {
       if (state.coop) coopTick(dt);
       if (state.cooldown > 0) state.cooldown -= dt;
       if (state.swapLock > 0) state.swapLock -= dt;
+      updateHolsterReload();
       updateStatusOverlays(dt);
       updateFireZones(dt);
       if (state.reloading > 0) {

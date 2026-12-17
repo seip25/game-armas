@@ -9,6 +9,8 @@ Hecho con HTML, CSS, JavaScript y [three.js](https://threejs.org) (incluido en `
 - Elegí **arma principal** y **secundaria**, y cambiá entre las dos con el botón **⇄** (tecla **Q**). Cada una guarda sus balas.
   - Principales: **rifle** (automático), **escopeta** (perdigones), **francotirador** (mira con zoom con el botón de mira o la tecla **E**; atraviesa 2 enemigos) y **subfusil** (muy rápido).
   - Secundarias: **pistola** (precisa), **revólver** (mucho daño, 6 balas) y **doble pistola** (una en cada mano, dispara alternando).
+  - El arma que tenés guardada **se recarga sola a los 3 segundos** (por ejemplo, el rifle mientras usás el revólver).
+- **Dificultad**: Fácil, Normal o Difícil. Cambia cuántos enemigos hay a la vez, qué tan seguido aparecen, cuánto pegan y qué tan rápido apuntan. En las salas contra bots la elige el anfitrión.
 - Tenés **100 de vida**. Cuando baja de 30 escuchás el latido y la pantalla se desatura.
 - Disparo al cuerpo o a la cabeza: la cabeza hace mucho más daño (la pistola mata de un tiro a la cabeza).
 - **Enemigos por tema** (se elige antes de jugar):
@@ -82,6 +84,8 @@ En los modos contra bots los enemigos son **compartidos**: el servidor decide cu
 **Granadas contra personas**: la granada se tira igual que contra bots; si al explotar el detector ve a un rival cerca de la explosión, el servidor le aplica el efecto: explosiva 55 de daño, incendiaria 35, hielo 15 y no puede disparar por 2,5 s, cegadora pantalla blanca 3,5 s.
 
 **Espectador**: el video va directo de celular a celular con WebRTC; el servidor solo reenvía los mensajes para conectarse. Sin servidor TURN funciona en la misma red Wi-Fi; entre redes móviles distintas puede no conectar.
+
+Con más jugadores aparecen enemigos más seguido y algunos más a la vez, pero menos que proporcional (más gente es un poco más fácil). Los números están al principio de `server/index.js` (`BOT_SPAWN_*`, `BOT_DIFFICULTY`); el daño y la puntería por dificultad están en `DIFFICULTIES` de `js/main.js`.
 
 La tabla de enemigos del servidor (`BOT_TYPES` y `BOT_THEMES` en `server/index.js`) tiene que coincidir con `ENEMY_TYPES` y `THEMES` de `js/enemies.js`.
 

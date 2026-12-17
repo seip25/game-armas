@@ -36,12 +36,23 @@ const THEMES = new Set(['zombis', 'robots', 'aranas', 'vampiros', 'mixto']);
 const DURATIONS = new Set([60, 120, 180]);
 const HORDE_SIZES = new Set([30, 50, 100, 150]);
 
+// Dificultad de las salas contra bots. El daño y la puntería de los enemigos los aplica cada celular
+// (DIFFICULTIES en js/main.js); acá se controla cuántos aparecen y qué tan seguido.
+const BOT_DIFFICULTY = {
+  facil: { delay: 1.35, alive: 0.75 },
+  normal: { delay: 1, alive: 1 },
+  dificil: { delay: 0.75, alive: 1.25 },
+};
+
 function sanitizeTheme(t) {
   return THEMES.has(t) ? t : 'zombis';
 }
 function sanitizeDuration(d) {
   const n = Number(d);
   return DURATIONS.has(n) ? n : 60;
+}
+function sanitizeDifficulty(d) {
+  return BOT_DIFFICULTY[d] ? d : 'normal';
 }
 function sanitizeHorde(h) {
   const n = Number(h);
@@ -143,6 +154,7 @@ function serializeRoom(room) {
     theme: room.theme,
     duration: room.duration,
     hordeSize: room.hordeSize,
+    difficulty: room.difficulty,
     remaining: room.remaining,
     totalKills: room.totalKills,
     round: room.round || 0,
@@ -454,11 +466,12 @@ function tickBots(room, now) {
   const aliveFactor = 1 + BOT_ALIVE_PER_EXTRA_PLAYER * (players - 1);
   const delayFactor = BOT_SPAWN_DELAY_BY_PLAYERS[Math.min(players, BOT_SPAWN_DELAY_BY_PLAYERS.length - 1)];
   const swarm = BOT_THEMES[room.theme]?.swarm ?? 1;
-  const maxAlive = Math.min(BOT_MAX_ALIVE, Math.round(Math.min(3 + Math.floor(progress * 4), 7) * swarm * aliveFactor));
+  const diff = BOT_DIFFICULTY[room.difficulty] || BOT_DIFFICULTY.normal;
+  const maxAlive = Math.min(BOT_MAX_ALIVE, Math.max(2, Math.round(Math.min(3 + Math.floor(progress * 4), 7) * swarm * aliveFactor * diff.alive)));
   if (room.bots.size >= maxAlive || budget() <= 0 || now < room.botNextSpawnAt) return;
   const aliveTypes = Array.from(room.bots.values(), (b) => b.type);
   spawnBot(room, pickBotType(room.theme, wave, aliveTypes), wave);
-  room.botNextSpawnAt = now + ((BOT_SPAWN_MIN_MS + Math.random() * BOT_SPAWN_RAND_MS) / swarm) * delayFactor;
+  room.botNextSpawnAt = now + ((BOT_SPAWN_MIN_MS + Math.random() * BOT_SPAWN_RAND_MS) / swarm) * delayFactor * diff.delay;
 }
 
 function streakMult(streak) {
@@ -574,6 +587,7 @@ function handleMessage(ws, raw) {
       theme: sanitizeTheme(msg.theme),
       duration: sanitizeDuration(msg.duration),
       hordeSize: sanitizeHorde(msg.hordeSize),
+      difficulty: sanitizeDifficulty(msg.difficulty),
       remaining: null,
       totalKills: 0,
       bossMarks: [],
@@ -685,6 +699,7 @@ function handleMessage(ws, raw) {
     if (msg.theme) room.theme = sanitizeTheme(msg.theme);
     if (msg.duration) room.duration = sanitizeDuration(msg.duration);
     if (msg.hordeSize) room.hordeSize = sanitizeHorde(msg.hordeSize);
+    if (msg.difficulty) room.difficulty = sanitizeDifficulty(msg.difficulty);
     broadcast(room, { type: 'room_state', room: serializeRoom(room) });
     return;
   }
