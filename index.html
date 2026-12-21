@@ -33,6 +33,10 @@
       <h2>Elegí tus armas</h2>
       <div id="weapon-list" class="weapon-list"></div>
 
+      <h2>Skin de armas</h2>
+      <div id="skin-list" class="chip-list"></div>
+      <p id="skin-desc" class="hint theme-desc"></p>
+
       <h2>Enemigos</h2>
       <div id="theme-list" class="chip-list"></div>
       <p id="theme-desc" class="hint theme-desc"></p>
@@ -44,13 +48,13 @@
       <div id="panel-offline">
         <h2>Modo de cámara</h2>
         <div id="mode-list" class="mode-list">
-          <label class="mode" id="mode-ar-label">
-            <input type="radio" name="mode" value="ar">
-            <span><b>Realidad aumentada</b><small id="ar-status">Comprobando…</small></span>
-          </label>
           <label class="mode">
             <input type="radio" name="mode" value="camera" checked>
-            <span><b>Cámara + giroscopio</b><small>Funciona en iPhone y Android</small></span>
+            <span><b>Cámara + giroscopio</b><small>Recomendado · iPhone y Android</small></span>
+          </label>
+          <label class="mode" id="mode-ar-label">
+            <input type="radio" name="mode" value="ar">
+            <span><b>Realidad aumentada (experimental)</b><small id="ar-status">Comprobando…</small></span>
           </label>
         </div>
 
@@ -77,6 +81,8 @@
           <select id="create-mode" aria-label="Modo online">
             <optgroup label="Contra personas (cámara)">
               <option value="1v1">1 vs 1 (a 5)</option>
+              <option value="duel">Duelo del Oeste (1 vs 1, al mejor de 3)</option>
+              <option value="infection">Infección (Zombis vs Humanos, 90 s)</option>
               <option value="teams">Equipos (a 10)</option>
               <option value="ffa">Todos vs todos (a 8)</option>
               <option value="elim">Eliminación: último en pie (a 3 rondas)</option>
@@ -175,6 +181,11 @@
     <div id="blind"></div>
     <div id="frost"></div>
     <div id="grenade-ghost"></div>
+    <div id="killcam" hidden>
+      <img id="killcam-img" alt="Killcam">
+      <div id="killcam-cap"></div>
+    </div>
+    <button id="duel-btn" class="duel-btn" type="button" hidden>BAJAR ARMA (LISTO)</button>
     <div id="spectate" hidden>
       <video id="spec-video" playsinline autoplay muted></video>
       <div class="spec-cross"></div>

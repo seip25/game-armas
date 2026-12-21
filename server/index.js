@@ -27,6 +27,10 @@ const MODES = {
   ffa: { kind: 'pvp', maxPlayers: 12, scoreLimit: 8, minPlayers: 2 },
   // Eliminación: sin reaparecer hasta la próxima ronda; gana la ronda el último en pie.
   elim: { kind: 'pvp', maxPlayers: 12, scoreLimit: 3, minPlayers: 2, rounds: true },
+  // Duelo del Oeste: 1v1 al mejor de 3 rondas. Bajan el celular, señal aleatoria y el primer tiro mata.
+  duel: { kind: 'pvp', maxPlayers: 2, scoreLimit: 3, minPlayers: 2, rounds: true, duel: true },
+  // Infección: 1 zombi (200 HP) vs humanos (100 HP) durante 90 s; humano eliminado se vuelve zombi.
+  infection: { kind: 'pvp', maxPlayers: 12, scoreLimit: 0, minPlayers: 2, infection: true },
   // Cooperativos / contra bots: cada celular pelea contra sus propios bots y el servidor suma.
   race: { kind: 'bots', maxPlayers: 8, scoreLimit: 0, minPlayers: 1 },
   horde: { kind: 'bots', maxPlayers: 6, scoreLimit: 0, minPlayers: 1 },
@@ -158,6 +162,7 @@ function serializeRoom(room) {
     remaining: room.remaining,
     totalKills: room.totalKills,
     round: room.round || 0,
+    duelPhase: room.duelPhase || null,
     remainingMs: room.endsAt ? Math.max(0, room.endsAt - Date.now()) : null,
     startInMs: room.botStartAt ? Math.max(0, room.botStartAt - Date.now()) : null,
     hasPassword: Boolean(room.password),
@@ -170,8 +175,11 @@ function serializeRoom(room) {
       name: p.name,
       weaponId: p.weaponId,
       team: p.team,
+      role: p.role || null,
+      duelReady: !!p.duelReady,
       shirtColor: p.shirtColor,
       hp: p.hp,
+      maxHp: p.role === 'zombie' ? 200 : 100,
       alive: p.alive,
       connected: p.connected !== false,
       kills: p.kills,
@@ -258,8 +266,27 @@ function finalizeRemove(roomId, playerId) {
   }
   if (room.status === 'playing' && room.mode === 'horde') checkHordeWipe(room);
   if (room.status === 'playing' && MODES[room.mode].rounds) checkRoundEnd(room);
+  if (room.status === 'playing' && room.mode === 'infection') checkInfectionEnd(room);
 
   broadcast(room, { type: 'room_state', room: serializeRoom(room) });
+}
+
+// ---------------------------------------------- Infección (Zombis vs Humanos)
+function finishInfection(room, winnerSide) {
+  if (room.status !== 'playing' || room.mode !== 'infection') return;
+  clearRoomTimers(room);
+  room.status = 'finished';
+  const winner = winnerSide === 'zombies' ? '¡Los Zombis!' : '¡Los Humanos sobrevivieron!';
+  broadcast(room, { type: 'game_over', winner, result: winnerSide, room: serializeRoom(room) });
+}
+
+function checkInfectionEnd(room) {
+  if (room.status !== 'playing' || room.mode !== 'infection') return;
+  const connected = Array.from(room.players.values()).filter((p) => p.connected !== false);
+  const humans = connected.filter((p) => p.role === 'human');
+  const zombies = connected.filter((p) => p.role === 'zombie');
+  if (!humans.length && zombies.length) finishInfection(room, 'zombies');
+  else if (!zombies.length && humans.length) finishInfection(room, 'humans');
 }
 
 // ---------------------------------------------- Rondas (eliminación)
@@ -290,9 +317,12 @@ function checkRoundEnd(room) {
 function startRound(room, n) {
   room.round = n;
   room.roundOver = false;
+  if (room.duelTimer) { clearTimeout(room.duelTimer); room.duelTimer = null; }
+  room.duelPhase = MODES[room.mode].duel ? 'holster' : null;
   for (const p of room.players.values()) {
     p.hp = 100;
     p.alive = true;
+    p.duelReady = false;
   }
   broadcast(room, { type: 'round_start', round: n, room: serializeRoom(room) });
 }
@@ -308,7 +338,7 @@ function applyPvpDamage(room, player, victim, dmg, zone, extra = {}) {
     dmg,
     zone,
     hp: victim.hp,
-    ...extra,
+    grenade: extra.grenade || null,
   });
   if (victim.hp > 0) return;
 
@@ -319,11 +349,17 @@ function applyPvpDamage(room, player, victim, dmg, zone, extra = {}) {
     room.teamScores[player.team] = (room.teamScores[player.team] || 0) + 1;
   }
 
+  let infectedNow = false;
+  if (room.mode === 'infection' && victim.role === 'human') {
+    victim.role = 'zombie';
+    infectedNow = true;
+  }
+
   let winner = null;
   if (room.mode === 'teams') {
     if (room.teamScores.red >= room.scoreLimit) winner = 'Equipo Rojo';
     else if (room.teamScores.blue >= room.scoreLimit) winner = 'Equipo Azul';
-  } else if (!MODES[room.mode].rounds && player.kills >= room.scoreLimit) {
+  } else if (!MODES[room.mode].rounds && !MODES[room.mode].infection && player.kills >= room.scoreLimit) {
     winner = player.name;
   }
 
@@ -337,14 +373,28 @@ function applyPvpDamage(room, player, victim, dmg, zone, extra = {}) {
     victimName: victim.name,
     zone,
     grenade: extra.grenade || null,
+    killcam: extra.killcam || null,
+    infected: infectedNow,
     room: serialized,
   });
   if (winner) {
     broadcast(room, { type: 'game_over', winner, room: serialized });
     return;
   }
+  if (room.mode === 'infection') {
+    checkInfectionEnd(room);
+    if (room.status !== 'playing') return;
+    victim.respawnTimer = setTimeout(() => {
+      victim.respawnTimer = null;
+      if (!rooms.has(room.id) || room.status !== 'playing') return;
+      victim.hp = victim.role === 'zombie' ? 200 : 100;
+      victim.alive = true;
+      broadcast(room, { type: 'respawned', playerId: victim.id, room: serializeRoom(room) });
+    }, infectedNow ? 3000 : 4000);
+    return;
+  }
   if (MODES[room.mode].rounds) {
-    checkRoundEnd(room); // en eliminación no se reaparece: queda de espectador
+    checkRoundEnd(room); // en eliminación y duelo no se reaparece hasta la próxima ronda
     return;
   }
   victim.respawnTimer = setTimeout(() => {
@@ -359,8 +409,10 @@ function applyPvpDamage(room, player, victim, dmg, zone, extra = {}) {
 function clearRoomTimers(room) {
   if (room.timer) { clearTimeout(room.timer); room.timer = null; }
   if (room.roundTimer) { clearTimeout(room.roundTimer); room.roundTimer = null; }
+  if (room.duelTimer) { clearTimeout(room.duelTimer); room.duelTimer = null; }
   room.endsAt = null;
   room.botStartAt = null;
+  room.duelPhase = null;
   if (room.bots) room.bots.clear();
 }
 
@@ -489,6 +541,8 @@ function newPlayer(ws, id, msg, team) {
     name: sanitizeName(msg.name),
     weaponId: sanitizeWeapon(msg.weaponId),
     team,
+    role: null,
+    duelReady: false,
     shirtColor: sanitizeColor(msg.shirtColor),
     hp: 100,
     alive: true,
@@ -539,11 +593,12 @@ function pickVictim(room, attacker, detectedColor) {
   for (const p of room.players.values()) {
     if (p.id === attacker.id || !p.alive) continue;
     if (room.mode === 'teams' && p.team === attacker.team) continue;
+    if (room.mode === 'infection' && p.role === attacker.role) continue;
     candidates.push(p);
   }
   if (!candidates.length) return null;
 
-  if (room.mode === '1v1') return candidates[0];
+  if (room.mode === '1v1' || room.mode === 'duel') return candidates[0];
 
   if (detectedColor) {
     const byShirt = candidates.find((p) => p.shirtColor === detectedColor);
@@ -740,6 +795,21 @@ function handleMessage(ws, raw) {
       p.wins = 0;
       p.streak = 0;
       p.lastKillAt = 0;
+      p.role = null;
+      p.duelReady = false;
+    }
+    if (MODES[room.mode].duel) {
+      room.duelPhase = 'holster';
+    }
+    if (room.mode === 'infection') {
+      const list = Array.from(room.players.values());
+      const zIdx = Math.floor(Math.random() * list.length);
+      list.forEach((p, i) => {
+        p.role = i === zIdx ? 'zombie' : 'human';
+        p.hp = i === zIdx ? 200 : 100;
+      });
+      room.endsAt = Date.now() + 90000;
+      room.timer = setTimeout(() => finishInfection(room, 'humans'), 90000);
     }
     if (MODES[room.mode].kind === 'bots') {
       room.nextBotId = 1;
@@ -851,11 +921,55 @@ function handleMessage(ws, raw) {
   if (msg.type === 'hit') {
     if (MODES[room.mode].kind !== 'pvp') return;
     if (room.status !== 'playing' || !player.alive) return;
+    if (MODES[room.mode].duel && room.duelPhase !== 'draw') return;
     const zone = msg.zone === 'head' ? 'head' : 'body';
     const wId = sanitizeWeapon(msg.weaponId || player.weaponId);
     const victim = pickVictim(room, player, msg.detectedColor);
     if (!victim) return;
-    applyPvpDamage(room, player, victim, WEAPON_DAMAGE[wId][zone], zone);
+    const killcam = typeof msg.killcam === 'string' && msg.killcam.startsWith('data:image/jpeg') && msg.killcam.length < 32000
+      ? msg.killcam : null;
+    let dmg = WEAPON_DAMAGE[wId][zone];
+    if (MODES[room.mode].duel) dmg = 100;
+    else if (room.mode === 'infection' && player.role === 'zombie') dmg = zone === 'head' ? 100 : 50;
+    applyPvpDamage(room, player, victim, dmg, zone, { killcam });
+    return;
+  }
+
+  if (msg.type === 'miss') {
+    if (MODES[room.mode].kind !== 'pvp' || room.status !== 'playing' || !player.alive) return;
+    for (const p of room.players.values()) {
+      if (p.id === player.id || !p.alive) continue;
+      if (room.mode === 'teams' && p.team === player.team) continue;
+      send(p.ws, { type: 'near_miss', attackerId: player.id });
+    }
+    return;
+  }
+
+  if (msg.type === 'duel_ready') {
+    if (!MODES[room.mode].duel || room.status !== 'playing' || !player.alive || room.roundOver) return;
+    const ready = !!msg.ready;
+    if (player.duelReady === ready) return;
+    player.duelReady = ready;
+    if (room.duelPhase === 'wait' && !ready) {
+      if (room.duelTimer) { clearTimeout(room.duelTimer); room.duelTimer = null; }
+      room.duelPhase = 'holster';
+      broadcast(room, { type: 'room_state', room: serializeRoom(room) });
+      return;
+    }
+    const alive = Array.from(room.players.values()).filter((p) => p.alive && p.connected !== false);
+    if (room.duelPhase === 'holster' && alive.length >= 2 && alive.every((p) => p.duelReady)) {
+      room.duelPhase = 'wait';
+      broadcast(room, { type: 'duel_wait', room: serializeRoom(room) });
+      const delay = 2000 + Math.random() * 2500;
+      room.duelTimer = setTimeout(() => {
+        room.duelTimer = null;
+        if (!rooms.has(room.id) || room.status !== 'playing' || room.duelPhase !== 'wait') return;
+        room.duelPhase = 'draw';
+        broadcast(room, { type: 'duel_draw', round: room.round, room: serializeRoom(room) });
+      }, delay);
+      return;
+    }
+    broadcast(room, { type: 'room_state', room: serializeRoom(room) });
     return;
   }
 

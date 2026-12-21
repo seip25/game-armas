@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { roundedBox, glowTexture, cachedGeo, applyRim, surfaceTex } from './gfx.js';
+import { cloneEnemyGLB } from './models.js';
 
 // ======================================================================= Tipos
 /**
@@ -838,6 +839,227 @@ function buildSpider(e, cfg) {
 
 const BUILDERS = { robot: buildRobot, zombie: buildZombie, vampire: buildVampire, bat: buildBat, spider: buildSpider };
 
+/** Construye el enemigo desde su modelo GLB de Blender y le suma detalles únicos por subtipo. */
+function tryBuildEnemyGLB(e, cfg) {
+  const accentHex = cfg.accent ?? 0x29323d;
+  const clothHex = cfg.cloth ?? 0x2a2e38;
+  const pantsHex = cfg.pants ?? 0x2b2f3a;
+  const capeHex = cfg.cape ?? 0x6a0a18;
+  const glow = glowMat(cfg.emissive, cfg.model === 'zombie' ? 2.2 : 3.0);
+  const accent = stdMat(accentHex, 0.48, 0.38);
+  const bone = stdMat(0xd8cfb8, 0.05, 0.72);
+  const gold = stdMat(0xd4aa42, 0.92, 0.25);
+
+  const matMap = {
+    Mat_Main: e.mainMat,
+    Mat_Eye: e.eyeMat,
+    Mat_Accent: accent,
+    Mat_Dark: darkMat(),
+    Mat_Joint: jointMat(),
+    Mat_Silver: silverJointMat(),
+    Mat_Emissive: glow,
+    Mat_Glass: visorGlassMat(),
+    Mat_Cloth: clothMat(clothHex, cfg.model === 'vampire' ? 0.65 : 0.94),
+    Mat_Pants: clothMat(pantsHex, 0.94),
+    Mat_Cape: shared(`cape${capeHex}`, () => new THREE.MeshStandardMaterial({
+      color: capeHex, roughness: 0.55, metalness: 0.1,
+      bumpMap: surfaceTex('clothWeave', 2, 2), bumpScale: 0.0025, side: THREE.DoubleSide,
+    })),
+    Mat_Shirt: clothMat(0xe8e2dc, 0.72),
+    Mat_Gold: gold,
+    Mat_Hair: stdMat(cfg.model === 'vampire' ? 0x0c0a0e : 0x1d1a16, 0.15, 0.5),
+    Mat_Bone: bone,
+    Mat_Blood: stdMat(cfg.blood ?? 0x4a0505, 0.1, 0.3),
+    Mat_Claw: stdMat(0x6e0a14, 0.2, 0.35),
+    Mat_Wing: shared('batWing', () => new THREE.MeshStandardMaterial({ color: 0x3a2228, roughness: 0.8, metalness: 0.0, side: THREE.DoubleSide })),
+    Mat_EarIn: stdMat(0x5a2832, 0.0, 0.8),
+    Mat_Fang: stdMat(0xf0ece4, 0.0, 0.45),
+  };
+
+  const glb = cloneEnemyGLB(cfg.model, matMap);
+  if (!glb) return false;
+
+  const { root, nodes } = glb;
+  const body = e.body;
+  const add = e._add.bind(e);
+  body.add(root);
+
+  // Registrar todos los meshes en hitMeshes ('head' si cuelgan de Head, si no 'body')
+  const headNode = nodes.Head || root;
+  const headSet = new Set();
+  headNode.traverse(o => { if (o.isMesh) headSet.add(o); });
+  root.traverse(o => {
+    if (!o.isMesh) return;
+    const part = headSet.has(o) ? 'head' : 'body';
+    o.userData = { enemy: e, part };
+    o.castShadow = true;
+    o.receiveShadow = false;
+    e.hitMeshes.push(o);
+  });
+
+  e.head = headNode;
+  e.legs = [];
+  e.arms = [];
+
+  if (cfg.model === 'robot') {
+    if (cfg.slim) root.scale.set(0.86, 1.0, 0.9);
+    else if (cfg.heavy) root.scale.set(1.16, 1.0, 1.16);
+    if (nodes.LegL && nodes.LegR) e.legs = [nodes.LegL, nodes.LegR];
+    if (nodes.ArmL && nodes.ArmR) {
+      e.arms = [nodes.ArmL, nodes.ArmR];
+      e.arms[0].rotation.x = -0.6;
+      e.arms[1].rotation.x = -0.2;
+    }
+    if (nodes.GunTip) e.gunTip = nodes.GunTip;
+    else { e.gunTip.position.set(0, -0.34, -0.66); (nodes.ArmR || body).add(e.gunTip); }
+
+    e._halo(root, cfg.emissive, 0.28, 0, 1.26, -0.195, true);
+    const vh = e._halo(headNode, cfg.emissive, 0.34, 0, 0.01, -0.155, false, 0.48);
+    vh.scale.set(0.34, 0.14, 1);
+
+    if (cfg.boss) {
+      add(new THREE.Mesh(G.rbox(0.04, 0.08, 0.2, 0.01), accent), 'head', headNode).position.set(0, 0.16, 0);
+      add(new THREE.Mesh(G.box(0.045, 0.025, 0.16), glow), null, headNode, false).position.set(0, 0.195, -0.01);
+    } else if (cfg.teleport) {
+      for (const sx of [-1, 1]) {
+        const horn = add(new THREE.Mesh(G.cone(0.022, 0.11, 6), accent), 'head', headNode);
+        horn.position.set(0.11 * sx, 0.12, 0.02); horn.rotation.set(-0.35, 0, -sx * 0.4);
+      }
+    }
+    if (cfg.heavy) {
+      for (const sx of [-0.14, 0.14]) {
+        add(new THREE.Mesh(G.cyl(0.028, 0.032, 0.24, 10), silverJointMat()), 'body', root).position.set(sx, 1.48, 0.19);
+      }
+    }
+    e.centerY = 1.1;
+    e.topY = 2.0;
+  } else if (cfg.model === 'zombie') {
+    if (cfg.slim) root.scale.set(0.88, 1.0, 0.92);
+    else if (cfg.heavy) root.scale.set(1.26, 1.0, 1.22);
+    if (nodes.LegL && nodes.LegR) e.legs = [nodes.LegL, nodes.LegR];
+    e.torso = nodes.Torso || root;
+    e.torso.rotation.x = -0.28;
+    e.jaw = nodes.Jaw || headNode;
+    e.jaw.rotation.x = 0.25;
+    e.attackHalos = [];
+    if (nodes.ArmL && nodes.ArmR) {
+      e.arms = [nodes.ArmL, nodes.ArmR];
+      e.arms.forEach((sh, i) => {
+        sh.rotation.x = 1.3;
+        sh.rotation.z = (i === 0 ? -1 : 1) * 0.08;
+        const ah = e._halo(sh, 0xff2020, 0.22, 0, -0.64, 0, false, 0.85);
+        ah.visible = false;
+        e.attackHalos.push(ah);
+      });
+    }
+    if (nodes.GunTip) e.gunTip = nodes.GunTip;
+    else { e.gunTip.position.set(0, -0.06, -0.14); headNode.add(e.gunTip); }
+
+    const eh = e._halo(headNode, cfg.emissive, 0.16, 0, 0.02, -0.125, false, 0.55);
+    eh.scale.set(0.2, 0.08, 1);
+
+    if (cfg.attack === 'ranged') {
+      add(new THREE.Mesh(G.sph(0.075, 12, 10), glow), 'body', e.torso, false).position.set(0, 0.48, -0.11);
+      e._halo(e.torso, cfg.emissive, 0.26, 0, 0.48, -0.16, true, 0.7);
+    }
+    if (cfg.heavy) {
+      for (const [px, py, pz] of [[-0.1, 0.22, -0.16], [0.11, 0.34, -0.15], [0.05, 0.44, 0.18]]) {
+        add(new THREE.Mesh(G.sph(0.048, 10, 8), glow), 'body', e.torso, false).position.set(px, py, pz);
+      }
+      e._halo(e.torso, cfg.emissive, 0.34, 0, 0.28, -0.17, true, 0.6);
+    }
+    if (cfg.boss) {
+      for (const sx of [-0.16, 0.16]) {
+        const sp = add(new THREE.Mesh(G.cone(0.035, 0.22, 6), bone), 'body', e.torso);
+        sp.position.set(sx, 0.46, 0.14); sp.rotation.set(0.4, 0, -sx * 2);
+      }
+      e._halo(e.torso, cfg.emissive, 0.4, 0.03, 0.33, -0.16, true, 0.75);
+    }
+    e.centerY = 1.05;
+    e.topY = 1.95;
+  } else if (cfg.model === 'vampire') {
+    if (nodes.LegL && nodes.LegR) e.legs = [nodes.LegL, nodes.LegR];
+    e.cape = nodes.Cape || new THREE.Group();
+    e.attackHalos = [];
+    if (nodes.ArmL && nodes.ArmR) {
+      e.arms = [nodes.ArmL, nodes.ArmR];
+      for (const sh of e.arms) {
+        sh.rotation.x = 0.1;
+        if (cfg.boss) add(new THREE.Mesh(G.rbox(0.14, 0.09, 0.14, 0.02), gold), 'body', sh);
+        const ah = e._halo(sh, 0xff2040, 0.22, 0, -0.65, 0, false, 0.85);
+        ah.visible = false;
+        e.attackHalos.push(ah);
+      }
+    }
+    if (nodes.GunTip) e.gunTip = nodes.GunTip;
+    else { e.gunTip.position.set(0, 1.3, -0.3); root.add(e.gunTip); }
+
+    e._halo(root, cfg.emissive, cfg.boss ? 0.24 : 0.16, 0, 1.16, -0.14, true);
+    const eh = e._halo(headNode, cfg.emissive, 0.16, 0, 0.015, -0.11, false, 0.6);
+    eh.scale.set(0.18, 0.07, 1);
+
+    if (cfg.boss) {
+      add(new THREE.Mesh(G.cyl(0.088, 0.078, 0.04, 12), gold), 'head', headNode).position.set(0, 0.125, 0);
+      for (let i = 0; i < 6; i++) {
+        const a = (i / 6) * Math.PI * 2;
+        add(new THREE.Mesh(G.cone(0.016, 0.06, 4), gold), 'head', headNode).position.set(Math.sin(a) * 0.082, 0.165, Math.cos(a) * 0.082);
+      }
+      add(new THREE.Mesh(G.sph(0.02, 8, 8), glow), null, headNode, false).position.set(0, 0.13, -0.086);
+    }
+    e.centerY = 1.15;
+    e.topY = 2.0;
+  } else if (cfg.model === 'bat') {
+    e.wings = [];
+    if (nodes.WingL) { nodes.WingL.userData.side = -1; e.wings.push(nodes.WingL); }
+    if (nodes.WingR) { nodes.WingR.userData.side = 1; e.wings.push(nodes.WingR); }
+    if (nodes.GunTip) e.gunTip = nodes.GunTip;
+    else { e.gunTip.position.set(0, 0.06, -0.12); root.add(e.gunTip); }
+    e._halo(headNode, cfg.emissive, 0.12, 0, 0.012, -0.07, false, 0.5);
+    e.centerY = 0.05;
+    e.topY = 0.35;
+  } else if (cfg.model === 'spider') {
+    const angles = [0.8, 0.28, -0.22, -0.72];
+    e.spiderLegs = [];
+    for (let idx = 0; idx < 8; idx++) {
+      const piv = nodes[`SpiderLeg${idx}`];
+      if (!piv) continue;
+      const side = idx < 4 ? -1 : 1;
+      const i = idx % 4;
+      const baseY = side > 0 ? angles[i] : Math.PI - angles[i];
+      piv.rotation.y = baseY;
+      e.spiderLegs.push({ pivot: piv, baseY, side, i, phase: (i % 2 === 0 ? 0 : Math.PI) + (side > 0 ? 0 : Math.PI) });
+    }
+    e.mandibles = [];
+    if (nodes.MandibleL) { nodes.MandibleL.userData.side = -1; e.mandibles.push(nodes.MandibleL); }
+    if (nodes.MandibleR) { nodes.MandibleR.userData.side = 1; e.mandibles.push(nodes.MandibleR); }
+
+    if (nodes.Turret) {
+      if (cfg.turret) {
+        e.turret = nodes.Turret;
+        if (nodes.GunTip) e.gunTip = nodes.GunTip;
+      } else {
+        nodes.Turret.visible = false;
+        e.gunTip.position.set(0, -0.05, -0.2);
+        headNode.add(e.gunTip);
+      }
+    }
+    const eh = e._halo(headNode, cfg.emissive, 0.24, 0, 0.015, -0.155, false, 0.55);
+    eh.scale.set(0.28, 0.1, 1);
+    e._halo(root, cfg.emissive, 0.34, 0, 0.55, 0.49, true);
+
+    if (cfg.boss) {
+      for (const sx of [-1, 0, 1]) {
+        const cr = add(new THREE.Mesh(G.cone(0.032, 0.12, 5), accent), 'head', headNode);
+        cr.position.set(sx * 0.08, 0.13, -0.04); cr.rotation.x = 0.2;
+      }
+    }
+    e.centerY = 0.45;
+    e.topY = 0.95;
+  }
+
+  return true;
+}
+
 // ======================================================================= Enemigo
 export class Enemy {
   constructor(scene, position, opts = {}) {
@@ -907,7 +1129,7 @@ export class Enemy {
     this.body = body;
     this.gunTip = new THREE.Object3D();
 
-    BUILDERS[cfg.model](this, cfg);
+    if (!tryBuildEnemyGLB(this, cfg)) BUILDERS[cfg.model](this, cfg);
 
     this.muzzleSprite = new THREE.Sprite(muzzleSpriteMat);
     this.muzzleSprite.scale.setScalar(0.24);

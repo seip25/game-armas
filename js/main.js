@@ -10,6 +10,7 @@ import { Grenade } from './grenades.js';
 import { PoseDetector } from './pose.js';
 import { OnlineClient } from './online.js';
 import { StreamHub } from './spectate.js';
+import { preloadModels, SKINS, isSkinUnlocked } from './models.js';
 
 const $ = (id) => document.getElementById(id);
 const ui = {
@@ -44,6 +45,8 @@ const ui = {
   diffList: $('diff-list'), diffDesc: $('diff-desc'), lobbyDiff: $('lobby-diff'),
   swap: $('swap-btn'), swapName: $('swap-name'), scopeBtn: $('scope-btn'), scopeOverlay: $('scope-overlay'),
   grenadeTypes: $('grenade-types'), grenadeGhost: $('grenade-ghost'), blind: $('blind'), frost: $('frost'),
+  skinList: $('skin-list'), skinDesc: $('skin-desc'),
+  killcam: $('killcam'), killcamImg: $('killcam-img'), killcamCap: $('killcam-cap'), duelBtn: $('duel-btn'),
   spectate: $('spectate'), specVideo: $('spec-video'), specName: $('spec-name'), specStatus: $('spec-status'),
   specPrev: $('spec-prev'), specNext: $('spec-next'),
 };
@@ -186,7 +189,18 @@ const state = {
   coopEndAt: 0, coopStartAt: 0, coopDown: false, coopRespawnT: 0, coopLastCount: -1,
   coopReady: false,       // la vista ya está armada para recibir enemigos del servidor
   coopPending: [],        // enemigos que llegaron mientras se armaba la vista
+  skin: localStorage.getItem('ga_skin') || 'tactico',
+  duelReady: false, duelManualReady: false,
+  infectionEndAt: 0,
 };
+// Estadísticas persistentes para desbloquear skins de armas
+const career = (() => {
+  try {
+    const d = JSON.parse(localStorage.getItem('ga_stats') || '{}');
+    return { kills: d.kills || 0, headshots: d.headshots || 0, wins: d.wins || 0 };
+  } catch { return { kills: 0, headshots: 0, wins: 0 }; }
+})();
+if (!isSkinUnlocked(state.skin, career)) state.skin = 'tactico';
 /** Enemigos compartidos de los modos contra bots: id del servidor → Enemy local. */
 const netEnemies = new Map();
 if (!THEMES[state.theme]) state.theme = 'zombis';
@@ -228,6 +242,9 @@ const online = new OnlineClient({
   onRoundOver(msg) { handleRoundOver(msg); },
   onRoundStart(msg) { handleRoundStart(msg); },
   onStatus(msg) { handleStatus(msg); },
+  onNearMiss(msg) { handleNearMiss(msg); },
+  onDuelWait(msg) { handleDuelWait(msg); },
+  onDuelDraw(msg) { handleDuelDraw(msg); },
   onRtc(from, data) { streamHub.handle(from, data); },
   onError(message) { setOnlineMsg(message, true); },
   onClose(reason) {
@@ -311,7 +328,78 @@ function buildWeaponRow(label, ids, slotKey) {
 buildWeaponRow('Principal', PRIMARY_IDS, 'primaryId');
 buildWeaponRow('Secundaria', SECONDARY_IDS, 'secondaryId');
 state.weaponId = state.primaryId;
-try { renderWeaponPreviews(previewCanvases); } catch (e) { console.warn('Sin miniaturas', e); }
+
+// ---- Skins de armas desbloqueables
+function renderSkinList() {
+  ui.skinList.innerHTML = '';
+  for (const [key, s] of Object.entries(SKINS)) {
+    const unlocked = isSkinUnlocked(key, career);
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'chip skin-chip' + (state.skin === key ? ' selected' : '') + (unlocked ? '' : ' locked');
+    b.dataset.skin = key;
+    b.innerHTML = `<i class="swatch" style="background:${s.swatch}"></i>${unlocked ? s.name : '🔒 ' + s.name}`;
+    b.addEventListener('click', () => {
+      if (!isSkinUnlocked(key, career)) {
+        const have = career[s.req.stat] || 0;
+        ui.skinDesc.textContent = `Bloqueada · Necesitás ${s.desc} (llevás ${have}/${s.req.count})`;
+        sfx.empty?.();
+        return;
+      }
+      selectSkin(key);
+    });
+    ui.skinList.append(b);
+  }
+  const cur = SKINS[state.skin] || SKINS.tactico;
+  ui.skinDesc.textContent = `${cur.name} · ${cur.req ? 'Desbloqueada' : cur.desc} · Total: ${career.kills} bajas, ${career.headshots} cabezas`;
+}
+
+function selectSkin(key) {
+  if (!SKINS[key] || !isSkinUnlocked(key, career)) return;
+  state.skin = key;
+  localStorage.setItem('ga_skin', key);
+  renderSkinList();
+  try { renderWeaponPreviews(previewCanvases, state.skin); } catch (e) { console.warn('Sin miniaturas', e); }
+  if (weapon && state.running) {
+    const savedAmmo = state.ammo;
+    equipWeapon(weapon.id);
+    state.ammo = savedAmmo;
+    updateHUD();
+  }
+}
+
+function recordCareerStat(killsD = 0, headsD = 0, winsD = 0) {
+  const before = {};
+  for (const k of Object.keys(SKINS)) before[k] = isSkinUnlocked(k, career);
+  career.kills += killsD;
+  career.headshots += headsD;
+  career.wins += winsD;
+  try { localStorage.setItem('ga_stats', JSON.stringify(career)); } catch { /* noop */ }
+  let unlockedNew = null;
+  for (const k of Object.keys(SKINS)) {
+    if (!before[k] && isSkinUnlocked(k, career)) unlockedNew = SKINS[k];
+  }
+  if (unlockedNew) {
+    showBanner(`¡SKIN ${unlockedNew.name.toUpperCase()} DESBLOQUEADA!`, 'Elegila en el menú de armas', 3200, true);
+    sfx.streak();
+  }
+  renderSkinList();
+}
+
+renderSkinList();
+try { renderWeaponPreviews(previewCanvases, state.skin); } catch (e) { console.warn('Sin miniaturas', e); }
+
+// Precargar modelos 3D reales exportados desde Blender (.glb) y refrescar menú/arma en cuanto estén listos
+preloadModels(() => {
+  try { renderWeaponPreviews(previewCanvases, state.skin); } catch (e) { console.warn('Miniaturas GLB', e); }
+  if (state.phase === 'idle') buildShowcase(state.theme);
+  if (weapon && state.running) {
+    const savedAmmo = state.ammo;
+    equipWeapon(weapon.id);
+    state.ammo = savedAmmo;
+    updateHUD();
+  }
+});
 
 // ---- Tema de enemigos
 function selectTheme(key) {
@@ -409,7 +497,7 @@ async function detectAR() {
   }
   radio.disabled = !ok;
   ui.arLabel.classList.toggle('disabled', !ok);
-  if (ok) radio.checked = true;
+  // Cámara + giroscopio queda seleccionada por defecto en todos los celulares
 }
 detectAR();
 
@@ -431,7 +519,8 @@ ui.start.addEventListener('click', async () => {
 
 // ---------------------------------------------------------------- Salas Online
 const MODE_LABELS = {
-  '1v1': '1 vs 1', teams: 'Equipos', ffa: 'Todos contra todos', elim: 'Eliminación',
+  '1v1': '1 vs 1', duel: 'Duelo del Oeste', infection: 'Infección',
+  teams: 'Equipos', ffa: 'Todos contra todos', elim: 'Eliminación',
   race: 'Carrera contra bots', horde: 'Horda cooperativa',
 };
 const COLOR_LABELS = { red: 'Roja', blue: 'Azul', green: 'Verde', yellow: 'Amarilla', dark: 'Negra', light: 'Blanca' };
@@ -534,6 +623,8 @@ function renderLobby(room, myId) {
     exitSpectate();
     streamHub.closeAll();
     setScope(false);
+    hideKillcam();
+    ui.duelBtn.hidden = true;
     ui.coopBoard.hidden = true;
     ui.hud.hidden = true;
     ui.gameover.hidden = true;
@@ -555,8 +646,10 @@ function renderLobby(room, myId) {
   const diffName = DIFFICULTIES[room.difficulty]?.name || 'Normal';
   const goal = room.mode === 'race' ? `${Math.round(room.duration / 60)} min · ${themeName} · ${diffName}`
     : room.mode === 'horde' ? `${room.hordeSize} enemigos · ${themeName} · ${diffName}`
-      : room.mode === 'elim' ? `Gana quien sume ${room.scoreLimit} rondas`
-        : `Meta ${room.scoreLimit} bajas`;
+      : room.mode === 'duel' ? `Al mejor de ${room.scoreLimit} rondas · 1 disparo mata`
+        : room.mode === 'infection' ? 'Sobreviví 90 s · Zombis (200 HP) vs Humanos'
+          : room.mode === 'elim' ? `Gana quien sume ${room.scoreLimit} rondas`
+            : `Meta ${room.scoreLimit} bajas`;
   ui.lobbyMode.textContent = `${MODE_LABELS[room.mode] || room.mode} · ${goal}${room.hasPassword ? ' · Con clave' : ''}`;
   ui.lobbyTeamRow.hidden = room.mode !== 'teams';
   const isHostNow = room.hostId === myId;
@@ -632,7 +725,15 @@ async function startOnlinePlay(room) {
   state.running = true;
   state.phase = 'play';
   state.onlineAlive = true;
-  state.hp = 100;
+  const meStart = room.players.find(p => p.id === online.playerId);
+  state.hp = meStart?.hp ?? 100;
+  state.duelReady = false;
+  state.duelManualReady = false;
+  state.infectionEndAt = room.mode === 'infection' ? performance.now() + (room.remainingMs ?? 90000) : 0;
+  hideKillcam();
+  ui.duelBtn.hidden = room.mode !== 'duel';
+  ui.duelBtn.classList.remove('ready');
+  ui.duelBtn.textContent = 'BAJAR ARMA (LISTO)';
   state.shots = 0;
   state.hits = 0;
   state.kills = 0;
@@ -647,8 +748,13 @@ async function startOnlinePlay(room) {
   if (camOk) {
     showBanner('Cargando detector de personas…', 'Apuntá con la cámara a tus rivales', 0);
     const ok = await poseDetector.init();
-    if (ok) showBanner('¡A jugar!', 'Tiro a la cabeza hace más daño', 2000);
-    else showBanner('Sin detector de personas', poseDetector.error || 'Probá recargar la página', 3500);
+    if (ok) {
+      if (room.mode === 'duel') showBanner('DUELO DEL OESTE', 'Bajá el celular hacia el piso (o tocá Listo) y esperá la señal', 3200);
+      else if (room.mode === 'infection') {
+        const z = meStart?.role === 'zombie';
+        showBanner(z ? '¡SOS EL ZOMBI!' : '¡SOS HUMANO!', z ? 'Infectá a los humanos · Tenés 200 de vida' : 'Sobreviví 90 segundos sin que te infecten', 3400, z);
+      } else showBanner('¡A jugar!', 'Tiro a la cabeza hace más daño · Cubrite detrás de objetos', 2400);
+    } else showBanner('Sin detector de personas', poseDetector.error || 'Probá recargar la página', 3500);
   } else {
     showBanner('Modo online sin cámara', 'Necesitás cámara trasera para detectar personas', 3500);
   }
@@ -670,11 +776,17 @@ function updateOnlineStats(room, myId) {
     ui.statBLabel.textContent = 'AZUL';
     ui.wave.textContent = room.teamScores?.red ?? 0;
     ui.score.textContent = room.teamScores?.blue ?? 0;
-  } else if (room.mode === 'elim') {
+  } else if (room.mode === 'elim' || room.mode === 'duel') {
     ui.statALabel.textContent = 'RONDA';
     ui.statBLabel.textContent = 'GANADAS';
     ui.wave.textContent = room.round || 1;
     ui.score.textContent = `${me?.wins ?? 0}/${room.scoreLimit}`;
+  } else if (room.mode === 'infection') {
+    const humans = room.players.filter(p => p.role === 'human' && p.connected !== false).length;
+    ui.statALabel.textContent = 'HUMANOS';
+    ui.statBLabel.textContent = 'ROL';
+    ui.wave.textContent = humans;
+    ui.score.textContent = me?.role === 'zombie' ? 'ZOMBI' : 'HUMANO';
   } else {
     ui.statALabel.textContent = 'BAJAS';
     ui.statBLabel.textContent = 'META';
@@ -687,20 +799,83 @@ function updateOnlineStats(room, myId) {
 /** Marcador de la partida contra personas: bajas/muertes (o rondas ganadas) y quién sigue vivo. */
 function renderPvpBoard(room, myId) {
   if (!room || state.mode !== 'online' || state.coop) return;
-  const elim = room.mode === 'elim';
+  const elim = room.mode === 'elim' || room.mode === 'duel';
+  const inf = room.mode === 'infection';
   const players = [...room.players].sort((a, b) =>
     elim ? (b.wins - a.wins) || (b.kills - a.kills) : (b.kills - a.kills) || (a.deaths - b.deaths));
-  const head = elim
-    ? `<div>ELIMINACIÓN · RONDA ${room.round || 1}</div><div class="big">${players.filter(p => p.alive).length} en pie</div>`
-    : `<div>${esc(MODE_LABELS[room.mode] || room.mode).toUpperCase()} · A ${room.scoreLimit}</div>`;
+  let head;
+  if (room.mode === 'duel') {
+    const st = room.duelPhase === 'draw' ? '¡DISPARÁ!' : room.duelPhase === 'wait' ? 'ESPERÁ…' : 'BAJEN EL ARMA';
+    head = `<div>DUELO · RONDA ${room.round || 1}</div><div class="big">${st}</div>`;
+  } else if (inf) {
+    const sec = Math.max(0, (state.infectionEndAt - performance.now()) / 1000);
+    head = `<div>INFECCIÓN</div><div class="big" id="coop-timer">${fmtTime(sec)}</div>`;
+  } else if (elim) {
+    head = `<div>ELIMINACIÓN · RONDA ${room.round || 1}</div><div class="big">${players.filter(p => p.alive).length} en pie</div>`;
+  } else {
+    head = `<div>${esc(MODE_LABELS[room.mode] || room.mode).toUpperCase()} · A ${room.scoreLimit}</div>`;
+  }
   const rows = players.slice(0, 8).map(p => {
-    const team = room.mode === 'teams' ? (p.team === 'red' ? '🔴 ' : '🔵 ') : '';
+    const badge = room.mode === 'teams' ? (p.team === 'red' ? '🔴 ' : '🔵 ')
+      : inf ? (p.role === 'zombie' ? '🧟 ' : '🧑 ')
+        : room.mode === 'duel' && p.duelReady && room.duelPhase !== 'draw' ? '✓ ' : '';
     const val = elim ? `${p.wins}★ · ${p.kills}` : `${p.kills} / ${p.deaths}`;
-    return `<li class="${p.id === myId ? 'me' : ''}${p.alive ? '' : ' down'}"><span>${team}${esc(p.name)}</span><b>${val}</b></li>`;
+    return `<li class="${p.id === myId ? 'me' : ''}${p.alive ? '' : ' down'}"><span>${badge}${esc(p.name)}</span><b>${val}</b></li>`;
   }).join('');
   ui.coopBoard.innerHTML = `${head}<ol>${rows}</ol>`;
   ui.coopBoard.hidden = false;
   if (spec.active) refreshSpectateTarget(room);
+}
+
+let killcamTimer = null;
+function showKillcam(src, caption) {
+  if (!src) return;
+  ui.killcamImg.src = src;
+  ui.killcamCap.textContent = caption;
+  ui.killcam.hidden = false;
+  clearTimeout(killcamTimer);
+  killcamTimer = setTimeout(() => { ui.killcam.hidden = true; }, 3500);
+}
+function hideKillcam() {
+  clearTimeout(killcamTimer);
+  ui.killcam.hidden = true;
+}
+
+/** Trazador entrante desde el rival visible en cámara (o desde el frente) cuando recibís un tiro o rozón. */
+function spawnIncomingPvpTracer(hitMe = true) {
+  camera.updateMatrixWorld(true);
+  camera.getWorldPosition(camPos);
+  camera.getWorldDirection(camDir);
+  const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
+  const up = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1);
+  const p = poseDetector.firstPersonScreen(ui.video);
+  const dist = p ? p.dist : 7;
+  const offX = p ? (p.x - 0.5) * dist * 1.1 : (Math.random() - 0.5) * 1.6;
+  const offY = p ? (0.5 - p.y) * dist * 0.7 : 0.1;
+  const from = camPos.clone().addScaledVector(camDir, dist).addScaledVector(right, offX).addScaledVector(up, offY);
+  const to = camPos.clone().addScaledVector(up, -0.15).addScaledVector(right, hitMe ? 0 : (Math.random() < 0.5 ? -0.55 : 0.55));
+  fx.tracer(from, to, 0xff4040, hitMe ? 0.018 : 0.012);
+}
+
+function handleNearMiss() {
+  if (state.mode !== 'online' || !state.onlineAlive) return;
+  sfx.whizz();
+  spawnIncomingPvpTracer(false);
+}
+
+function handleDuelWait(msg) {
+  if (state.mode !== 'online') return;
+  updateOnlineStats(msg.room, online.playerId);
+  showBanner('ESPERÁ LA SEÑAL…', 'Mantené el arma baja hasta el aviso', 0);
+}
+
+function handleDuelDraw(msg) {
+  if (state.mode !== 'online') return;
+  ui.duelBtn.hidden = true;
+  updateOnlineStats(msg.room, online.playerId);
+  sfx.streak();
+  vibrate([60, 30, 80]);
+  showBanner('¡DESENFUNDÁ!', '¡El primer tiro gana la ronda!', 1600, true);
 }
 
 function handleOnlineDamaged(msg) {
@@ -714,6 +889,8 @@ function handleOnlineDamaged(msg) {
     state.hp = msg.hp;
     sfx.hurt();
     vibrate(120);
+    fx.shake = Math.max(fx.shake, 0.3);
+    if (!msg.grenade) spawnIncomingPvpTracer(true);
     restartAnim(ui.vignette, 'hit', 60);
     updateHUD();
   } else if (msg.attackerId === online.playerId) {
@@ -734,6 +911,7 @@ function handleOnlineKilled(msg) {
   if (msg.killerId === online.playerId) {
     sfx.kill();
     vibrate([20, 30, 40]);
+    recordCareerStat(1, head ? 1 : 0, 0);
   }
   if (msg.victimId === online.playerId) {
     state.onlineAlive = false;
@@ -742,10 +920,15 @@ function handleOnlineKilled(msg) {
     cancelAimGrenade();
     state.triggerHeld = false;
     updateHUD();
+    if (msg.killcam) showKillcam(msg.killcam, `Te eliminó ${msg.killerName} (${how})`);
     if (msg.room?.mode === 'elim') {
       streamHub.stopAllOutgoing();
       showBanner('ELIMINADO', 'Mirá la ronda desde la cámara de otro jugador', 2000);
       setTimeout(() => { if (state.mode === 'online' && !state.onlineAlive && state.phase === 'play') enterSpectate(); }, 1800);
+    } else if (msg.room?.mode === 'duel') {
+      showBanner('¡TE GANARON EL DUELO!', 'Preparate para la próxima ronda', 2800);
+    } else if (msg.infected) {
+      showBanner('¡TE INFECTARON!', 'Reaparecés como ZOMBI (200 HP) en 3 s…', 2900, true);
     } else {
       showBanner('ELIMINADO', 'Reaparecés en 4 segundos…', 3800);
     }
@@ -757,11 +940,13 @@ function handleOnlineKilled(msg) {
 function handleOnlineRespawned(msg) {
   if (state.mode !== 'online') return;
   if (msg.playerId === online.playerId) {
+    const me = msg.room?.players?.find(p => p.id === online.playerId);
     state.onlineAlive = true;
-    state.hp = 100;
+    state.hp = me?.hp ?? 100;
+    hideKillcam();
     refillPvpGrenades();
     updateHUD();
-    showBanner('¡DE VUELTA!', '', 1200);
+    showBanner(me?.role === 'zombie' ? '¡SOS ZOMBI! (200 HP)' : '¡DE VUELTA!', me?.role === 'zombie' ? 'Infectá a los humanos' : '', 1500, me?.role === 'zombie');
   }
   updateOnlineStats(msg.room, online.playerId);
 }
@@ -778,15 +963,22 @@ function handleRoundOver(msg) {
 function handleRoundStart(msg) {
   if (state.mode !== 'online') return;
   exitSpectate();
+  hideKillcam();
   state.onlineAlive = true;
   state.hp = 100;
   state.blindT = 0;
   state.pvpFrozenT = 0;
+  state.duelReady = false;
+  state.duelManualReady = false;
+  const isDuel = msg.room?.mode === 'duel';
+  ui.duelBtn.hidden = !isDuel;
+  ui.duelBtn.classList.remove('ready');
+  ui.duelBtn.textContent = 'BAJAR ARMA (LISTO)';
   refillPvpGrenades();
   resetLoadout();
   updateOnlineStats(msg.room, online.playerId);
   updateHUD();
-  showBanner(`RONDA ${msg.round}`, '¡El último en pie gana!', 1600);
+  showBanner(`RONDA ${msg.round}`, isDuel ? 'Bajá el celular hacia el piso para empezar' : '¡El último en pie gana!', 2000);
   sfx.wave();
 }
 
@@ -1030,7 +1222,7 @@ function equipWeapon(id) {
     if (weapon.flash2) fx.disposeMuzzleFlash(weapon.flash2);
   }
   const stats = WEAPONS[id] || WEAPONS.pistola;
-  const m = buildWeaponModel(id, true);
+  const m = buildWeaponModel(id, true, state.skin);
   weaponRig.add(m.group);
   weapon = {
     id, stats, group: m.group, muzzle: m.muzzle, slide: m.slide, pump: m.pump, ejectPort: m.ejectPort,
@@ -1378,6 +1570,7 @@ const streakMult = (n) => (n >= 4 ? 2.5 : n === 3 ? 2 : n === 2 ? 1.5 : 1);
 function creditKill(enemy, head, boom, serverPts = null, serverStreak = null) {
   state.kills++;
   if (head) state.headshots++;
+  recordCareerStat(1, head ? 1 : 0, 0);
   state.streak = serverStreak ?? (state.streakTimer > 0 ? state.streak + 1 : 1);
   state.streakTimer = 3.0;
   state.bestStreak = Math.max(state.bestStreak, state.streak);
@@ -1768,11 +1961,31 @@ function tryFire() {
   if (state.scoped) muzzlePos.copy(camPos).addScaledVector(up, -0.05).addScaledVector(camDir, 0.3);
 
   if (state.mode === 'online') {
-    fx.tracer(muzzlePos, tmpV.copy(camPos).addScaledVector(camDir, 18));
+    if (online.room?.mode === 'duel' && online.room.duelPhase !== 'draw') {
+      sfx.empty();
+      flashText(window.innerWidth / 2, window.innerHeight * 0.44, '¡ESPERÁ LA SEÑAL!', 'blocked');
+      return;
+    }
     const hit = poseDetector.checkCrosshair(ui.video);
     if (hit.hit) {
+      const dist = hit.dist || 8;
+      tmpV.copy(camPos).addScaledVector(camDir, dist);
+      fx.tracer(muzzlePos, tmpV, hit.zone === 'head' ? 0xffe066 : 0xffd080, 0.018);
+      fx.impact(tmpV, hit.zone === 'head' ? 0xff4040 : 0xffd080, 0.25, hit.zone === 'head');
+      fx.blood(tmpV, 0x8a0808, hit.zone === 'head' ? 14 : 7, 0.05);
       state.hits++;
-      online.sendHit(hit.zone, weapon.id, hit.color);
+      const kc = poseDetector.captureKillcam(ui.video, hit.zone);
+      online.sendHit(hit.zone, weapon.id, hit.color, kc);
+    } else if (hit.blocked) {
+      const dist = Math.max(1.0, (hit.dist || 4) * 0.85);
+      tmpV.copy(camPos).addScaledVector(camDir, dist);
+      fx.tracer(muzzlePos, tmpV, 0xc8d8e8, 0.014);
+      fx.groundImpact(tmpV);
+      flashText(window.innerWidth / 2, window.innerHeight * 0.44, 'CUBIERTO', 'blocked');
+      online.sendMiss();
+    } else {
+      fx.tracer(muzzlePos, tmpV.copy(camPos).addScaledVector(camDir, 18));
+      if (hit.near) online.sendMiss();
     }
   } else {
     const targets = hitTargets(true);
@@ -2244,8 +2457,10 @@ function handleCoopGameOver(msg) {
 }
 // ---------------------------------------------------------------- HUD
 function updateHUD() {
+  const meOnline = state.mode === 'online' ? online.room?.players?.find(p => p.id === online.playerId) : null;
+  const maxHp = meOnline?.maxHp || 100;
   ui.hpValue.textContent = state.hp;
-  ui.hpFill.style.width = state.hp + '%';
+  ui.hpFill.style.width = Math.min(100, (state.hp / maxHp) * 100) + '%';
   ui.hpFill.classList.toggle('low', state.hp <= 30);
   document.body.classList.toggle('low-hp', state.running && state.phase === 'play' && state.hp > 0 && state.hp <= 30);
 
@@ -2433,6 +2648,31 @@ ui.reload.addEventListener('click', () => startReload());
 ui.exit.addEventListener('click', () => exitToMenu());
 ui.retry.addEventListener('click', () => newGame());
 ui.backMenu.addEventListener('click', () => exitToMenu());
+ui.duelBtn.addEventListener('click', () => {
+  if (state.mode !== 'online' || online.room?.mode !== 'duel') return;
+  state.duelManualReady = !state.duelManualReady;
+  ui.duelBtn.classList.toggle('ready', state.duelManualReady);
+  ui.duelBtn.textContent = state.duelManualReady ? '✓ LISTO · ESPERANDO' : 'BAJAR ARMA (LISTO)';
+});
+
+// Recarga agitando el celular (sacudida firme con 1.2 s de enfriamiento)
+let lastAcc = null;
+let lastShakeReload = 0;
+window.addEventListener('devicemotion', (e) => {
+  if (state.phase !== 'play' || !weapon || state.reloading > 0 || state.ammo >= weapon.stats.mag) return;
+  const a = e.accelerationIncludingGravity;
+  if (!a || a.x == null) return;
+  if (lastAcc) {
+    const delta = Math.hypot(a.x - lastAcc.x, a.y - lastAcc.y, a.z - lastAcc.z);
+    const now = performance.now();
+    if (delta > 16 && now - lastShakeReload > 1200) {
+      lastShakeReload = now;
+      vibrate(35);
+      startReload();
+    }
+  }
+  lastAcc = { x: a.x, y: a.y, z: a.z };
+});
 
 let downAt = 0;
 renderer.domElement.addEventListener('pointerdown', () => { downAt = performance.now(); });
@@ -2458,6 +2698,8 @@ window.addEventListener('keyup', (e) => {
 
 function exitToMenu() {
   setScope(false);
+  hideKillcam();
+  ui.duelBtn.hidden = true;
   exitSpectate();
   streamHub.closeAll();
   state.running = false;
@@ -2536,11 +2778,11 @@ function loop(time, frame) {
   }
   camera.updateMatrixWorld(true);
 
-  // Sol sigue la posición de la cámara para mantener nítidas las sombras
+  // Sol sigue la posición de la cámara y la dirección de la luz real medida por la cámara
   camera.getWorldPosition(camPos);
   const fY = currentFloorY();
   sun.target.position.set(camPos.x, fY, camPos.z);
-  sun.position.set(camPos.x + 4, fY + 10, camPos.z + 3);
+  sun.position.set(camPos.x + sunOffset.x, fY + sunOffset.y, camPos.z + sunOffset.z);
 
   if (state.running) {
     enemyCtx.playerPos.copy(camPos);
@@ -2575,8 +2817,36 @@ function loop(time, frame) {
           ui.poseOverlay.width = window.innerWidth;
           ui.poseOverlay.height = window.innerHeight;
         }
-        poseDetector.drawOverlay(poseCtx, ui.video, ui.poseOverlay.width, ui.poseOverlay.height);
-        ui.crosshair.classList.toggle('on-target', poseDetector.checkCrosshair(ui.video).hit);
+        const crossState = poseDetector.checkCrosshair(ui.video);
+        const room = online.room;
+        const me = room?.players?.find(p => p.id === online.playerId);
+        const rival = room?.players?.find(p =>
+          p.id !== online.playerId && p.alive &&
+          (room.mode !== 'teams' || p.team !== me?.team) &&
+          (room.mode !== 'infection' || p.role !== me?.role)
+        ) || null;
+        poseDetector.drawOverlay(poseCtx, ui.video, ui.poseOverlay.width, ui.poseOverlay.height, rival, crossState);
+        ui.crosshair.classList.toggle('on-target', crossState.hit);
+
+        // Duelo del Oeste: detectar si bajó el celular (pitch < -0.55) o pulsó Listo
+        if (room?.mode === 'duel' && state.onlineAlive && room.duelPhase !== 'draw') {
+          const ready = state.duelManualReady || look.pitch < -0.55;
+          if (ready !== state.duelReady) {
+            state.duelReady = ready;
+            online.sendDuelReady(ready);
+            ui.duelBtn.classList.toggle('ready', ready);
+            ui.duelBtn.textContent = ready ? '✓ LISTO · ESPERANDO' : 'BAJAR ARMA (LISTO)';
+          }
+        }
+        // Infección: actualizar contador de 90 s
+        if (room?.mode === 'infection' && state.infectionEndAt) {
+          const el = document.getElementById('coop-timer');
+          if (el) {
+            const sec = Math.max(0, (state.infectionEndAt - performance.now()) / 1000);
+            el.textContent = fmtTime(sec);
+            el.classList.toggle('warn', sec <= 15);
+          }
+        }
       } else {
         updateWaves(dt);
 
@@ -2745,10 +3015,13 @@ function loop(time, frame) {
 // así los enemigos quedan iluminados parecido al lugar real (más oscuros de noche, cálidos con luz amarilla…).
 const lightProbe = { canvas: null, ctx: null, t: 0, target: null };
 const baseLights = { hemi: 0.6, sun: 2.5, env: 0.9 };
+const sunOffset = new THREE.Vector3(4, 10, 3);
+const sunTargetOffset = new THREE.Vector3(4, 10, 3);
 function updateLightEstimate(dt) {
   const videoOn = ui.video.classList.contains('on') && ui.video.readyState >= 2 && !renderer.xr.isPresenting;
   let tHemi = baseLights.hemi, tSun = baseLights.sun, tEnv = baseLights.env;
   let tColor = null;
+  sunTargetOffset.set(4, 10, 3);
   if (videoOn) {
     lightProbe.t -= dt;
     if (lightProbe.t <= 0) {
@@ -2762,11 +3035,22 @@ function updateLightEstimate(dt) {
         lightProbe.ctx.drawImage(ui.video, 0, 0, 16, 9);
         const d = lightProbe.ctx.getImageData(0, 0, 16, 9).data;
         let r = 0, g = 0, b = 0;
-        for (let i = 0; i < d.length; i += 4) { r += d[i]; g += d[i + 1]; b += d[i + 2]; }
-        const n = d.length / 4 * 255;
+        let lLum = 0, rLum = 0, tLum = 0, bLum = 0;
+        for (let y = 0; y < 9; y++) {
+          for (let x = 0; x < 16; x++) {
+            const idx = (y * 16 + x) * 4;
+            const pr = d[idx] / 255, pg = d[idx + 1] / 255, pb = d[idx + 2] / 255;
+            const lumPx = 0.2126 * pr + 0.7152 * pg + 0.0722 * pb;
+            r += pr; g += pg; b += pb;
+            if (x < 8) lLum += lumPx; else rLum += lumPx;
+            if (y < 5) tLum += lumPx; else bLum += lumPx;
+          }
+        }
+        const n = 16 * 9;
         r /= n; g /= n; b /= n;
         const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        lightProbe.target = { r, g, b, lum };
+        lLum /= 72; rLum /= 72; tLum /= 80; bLum /= 64;
+        lightProbe.target = { r, g, b, lum, dx: rLum - lLum, dy: tLum - bLum };
       } catch { lightProbe.target = null; }
     }
     const L = lightProbe.target;
@@ -2777,12 +3061,22 @@ function updateLightEstimate(dt) {
       tEnv = 0.45 + 0.6 * k;
       const m = Math.max(L.r, L.g, L.b, 0.01);
       tColor = new THREE.Color(0.55 + 0.45 * L.r / m, 0.55 + 0.45 * L.g / m, 0.55 + 0.45 * L.b / m);
+      // Orientar el sol hacia el lado más luminoso de la cámara (ventana / foco real)
+      const camY = cameraYaw();
+      const sideX = THREE.MathUtils.clamp(L.dx * 16, -7, 7);
+      const fwdZ = 3.5;
+      sunTargetOffset.set(
+        sideX * Math.cos(camY) + fwdZ * Math.sin(camY),
+        THREE.MathUtils.clamp(9.5 + L.dy * 6, 6.5, 13),
+        -sideX * Math.sin(camY) + fwdZ * Math.cos(camY)
+      );
     }
   }
   const a = Math.min(1, dt * 2);
   hemi.intensity += (tHemi - hemi.intensity) * a;
   sun.intensity += (tSun - sun.intensity) * a;
   scene.environmentIntensity += (tEnv - scene.environmentIntensity) * a;
+  sunOffset.lerp(sunTargetOffset, a);
   if (tColor) { hemi.color.lerp(tColor, a); sun.color.lerp(tColor, a * 0.5); }
   else { hemi.color.lerp(WHITE, a); sun.color.lerp(WHITE, a); }
 }
@@ -2847,6 +3141,6 @@ renderer.setAnimationLoop(loop);
 
 // Para pruebas automatizadas
 window.__game = {
-  state, camera, scene, tryFire, newGame, fx, renderer,
-  spawnPickup, throwGrenade, spawnEnemy, collectPickup, selectTheme, online, netEnemies,
+  state, camera, scene, tryFire, newGame, fx, renderer, career,
+  spawnPickup, throwGrenade, spawnEnemy, collectPickup, selectTheme, selectSkin, equipWeapon, recordCareerStat, online, netEnemies,
 };

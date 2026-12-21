@@ -83,6 +83,14 @@ export class OnlineClient {
           this.cb.onRoundStart?.(msg);
         } else if (msg.type === 'status') {
           this.cb.onStatus?.(msg);
+        } else if (msg.type === 'near_miss') {
+          this.cb.onNearMiss?.(msg);
+        } else if (msg.type === 'duel_wait') {
+          this.room = msg.room;
+          this.cb.onDuelWait?.(msg);
+        } else if (msg.type === 'duel_draw') {
+          this.room = msg.room;
+          this.cb.onDuelDraw?.(msg);
         } else if (msg.type === 'rtc') {
           this.cb.onRtc?.(msg.from, msg.data);
         } else if (msg.type === 'bot_spawn') {
@@ -221,8 +229,16 @@ export class OnlineClient {
     this.send({ type: 'start' });
   }
 
-  sendHit(zone, weaponId, detectedColor) {
-    this.send({ type: 'hit', zone, weaponId, detectedColor });
+  sendHit(zone, weaponId, detectedColor, killcam = null) {
+    this.send({ type: 'hit', zone, weaponId, detectedColor, killcam });
+  }
+
+  sendMiss() {
+    this.send({ type: 'miss' });
+  }
+
+  sendDuelReady(ready) {
+    this.send({ type: 'duel_ready', ready: !!ready });
   }
 
   backToLobby() {

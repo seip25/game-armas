@@ -541,3 +541,33 @@ body.spectating #hud .top-bar { z-index: 7; }
 /* La mira oscurece la escena pero no los controles */
 #scope-overlay { z-index: 1; }
 #hud .top-bar, #hud .bottom-bar { z-index: 2; }
+
+/* ---------- Skins desbloqueables */
+.chip.skin-chip { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 78px; }
+.chip.skin-chip .swatch {
+  width: 12px; height: 12px; border-radius: 50%; flex: 0 0 auto;
+  border: 1px solid rgba(255,255,255,.5);
+}
+.chip.locked { opacity: .48; border-style: dashed; }
+
+/* ---------- Killcam, cobertura y Duelo del Oeste */
+.floater.blocked { color: #b8c8d8; font-size: 16px; letter-spacing: 1px; }
+#killcam {
+  position: absolute; left: 50%; top: 52%; transform: translate(-50%, -50%);
+  width: min(300px, 82vw); border-radius: 12px; overflow: hidden;
+  border: 2px solid var(--danger); background: #0a0d12;
+  box-shadow: 0 12px 34px rgba(0, 0, 0, .75); pointer-events: none; z-index: 12;
+}
+#killcam img { display: block; width: 100%; height: auto; }
+#killcam-cap {
+  padding: 6px 10px; font-size: 12px; font-weight: 800; letter-spacing: .5px;
+  text-align: center; background: rgba(15, 18, 25, .92); color: #fff;
+}
+.duel-btn {
+  position: absolute; left: 50%; bottom: calc(122px + env(safe-area-inset-bottom));
+  transform: translateX(-50%); z-index: 6;
+  padding: 12px 22px; border-radius: 999px; border: 2px solid var(--accent-2);
+  background: rgba(14, 18, 26, .82); color: var(--accent-2);
+  font: 900 13px/1 inherit; letter-spacing: 1.5px; cursor: pointer;
+}
+.duel-btn.ready { background: rgba(54, 210, 107, .25); border-color: var(--ok); color: var(--ok); }

@@ -3,7 +3,10 @@ const WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/w
 const MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
 
 /**
- * Detector de personas con MediaPipe Pose para distinguir cuerpo y cabeza en modo online.
+ * Detector de personas con MediaPipe Pose:
+ * - Distingue tiro a la cabeza y al cuerpo.
+ * - Usa máscara de segmentación + visibilidad de landmarks para detectar cobertura real detrás de cajas/paredes.
+ * - Estima la distancia del rival para trazadores 3D exactos, dibuja barra de vida sobre la cabeza y captura Killcam.
  */
 export class PoseDetector {
   constructor() {
@@ -14,10 +17,19 @@ export class PoseDetector {
     this.poses = [];
     this.lastRun = 0;
 
+    this.maskData = null;
+    this.maskW = 0;
+    this.maskH = 0;
+
     this.sampleCanvas = document.createElement('canvas');
     this.sampleCanvas.width = 12;
     this.sampleCanvas.height = 12;
     this.sampleCtx = this.sampleCanvas.getContext('2d', { willReadFrequently: true });
+
+    this.killCanvas = document.createElement('canvas');
+    this.killCanvas.width = 320;
+    this.killCanvas.height = 180;
+    this.killCtx = this.killCanvas.getContext('2d');
   }
 
   async init() {
@@ -27,21 +39,22 @@ export class PoseDetector {
     try {
       const vision = await import(/* webpackIgnore: true */ VISION_URL);
       const fileset = await vision.FilesetResolver.forVisionTasks(WASM_URL);
+      const baseOpts = {
+        runningMode: 'VIDEO',
+        numPoses: 4,
+        minPoseDetectionConfidence: 0.45,
+        minTrackingConfidence: 0.45,
+        outputSegmentationMasks: true,
+      };
       try {
         this.landmarker = await vision.PoseLandmarker.createFromOptions(fileset, {
+          ...baseOpts,
           baseOptions: { modelAssetPath: MODEL_URL, delegate: 'GPU' },
-          runningMode: 'VIDEO',
-          numPoses: 4,
-          minPoseDetectionConfidence: 0.45,
-          minTrackingConfidence: 0.45,
         });
       } catch {
         this.landmarker = await vision.PoseLandmarker.createFromOptions(fileset, {
+          ...baseOpts,
           baseOptions: { modelAssetPath: MODEL_URL, delegate: 'CPU' },
-          runningMode: 'VIDEO',
-          numPoses: 4,
-          minPoseDetectionConfidence: 0.45,
-          minTrackingConfidence: 0.45,
         });
       }
       this.ready = true;
@@ -58,11 +71,32 @@ export class PoseDetector {
     if (!this.ready || !this.landmarker || !videoEl || videoEl.readyState < 2) return;
     if (nowMs - this.lastRun < 75) return;
     this.lastRun = nowMs;
+    let res = null;
     try {
-      const res = this.landmarker.detectForVideo(videoEl, nowMs);
+      res = this.landmarker.detectForVideo(videoEl, nowMs);
       this.poses = res?.landmarks || [];
+      const masks = res?.segmentationMasks;
+      if (masks && masks.length) {
+        const m0 = masks[0];
+        const arr = m0.getAsFloat32Array();
+        if (!this.maskData || this.maskData.length !== arr.length) {
+          this.maskData = new Float32Array(arr.length);
+        }
+        this.maskData.set(arr);
+        this.maskW = m0.width;
+        this.maskH = m0.height;
+      } else {
+        this.maskW = 0;
+        this.maskH = 0;
+      }
     } catch {
       // ignorar frame puntual si el video cambia de tamaño
+    } finally {
+      if (res?.segmentationMasks) {
+        for (const mask of res.segmentationMasks) {
+          try { mask.close(); } catch { /* noop */ }
+        }
+      }
     }
   }
 
@@ -86,6 +120,18 @@ export class PoseDetector {
       x: (lm.x * m.dispW - m.offX) / m.cw,
       y: (lm.y * m.dispH - m.offY) / m.ch,
     };
+  }
+
+  /** Valor de la máscara de persona (0..1) en una coordenada normalizada de pantalla (sx, sy). */
+  sampleMaskAtScreen(videoEl, sx, sy) {
+    if (!this.maskData || !this.maskW || !this.maskH) return 1.0;
+    const m = this._coverMetrics(videoEl);
+    const vx = (sx * m.cw + m.offX) / m.dispW;
+    const vy = (sy * m.ch + m.offY) / m.dispH;
+    if (vx < 0 || vx >= 1 || vy < 0 || vy >= 1) return 0;
+    const px = Math.min(this.maskW - 1, Math.max(0, Math.floor(vx * this.maskW)));
+    const py = Math.min(this.maskH - 1, Math.max(0, Math.floor(vy * this.maskH)));
+    return this.maskData[py * this.maskW + px];
   }
 
   sampleShirtColor(videoEl, lm) {
@@ -120,10 +166,12 @@ export class PoseDetector {
     return null;
   }
 
-  /** Comprueba si la mira central (0.5, 0.5) apunta a la cabeza o cuerpo de una persona. */
+  /** Comprueba si la mira central (0.5, 0.5) apunta a la cabeza/cuerpo, o si el rival está cubierto. */
   checkCrosshair(videoEl) {
-    if (!this.poses.length || !videoEl || videoEl.readyState < 2) return { hit: false };
+    if (!this.poses.length || !videoEl || videoEl.readyState < 2) return { hit: false, near: false };
     const m = this._coverMetrics(videoEl);
+    const maskCenter = this.sampleMaskAtScreen(videoEl, 0.5, 0.5);
+    let anyNear = false;
 
     for (const lm of this.poses) {
       const nose = lm[0];
@@ -135,13 +183,20 @@ export class PoseDetector {
       const sL = this._toScreen(ls, m);
       const sR = this._toScreen(rs, m);
       const shoulderDist = Math.hypot(sL.x - sR.x, sL.y - sR.y);
+      const dist = Math.min(18, Math.max(1.2, 0.45 / Math.max(shoulderDist, 0.05)));
 
       if (nose) {
         const sN = this._toScreen(nose, m);
         const headR = Math.max(0.05, shoulderDist * 0.45);
-        if (Math.hypot(0.5 - sN.x, 0.5 - sN.y) <= headR) {
-          return { hit: true, zone: 'head', color: this.sampleShirtColor(videoEl, lm) };
+        const dHead = Math.hypot(0.5 - sN.x, 0.5 - sN.y);
+        if (dHead <= headR) {
+          const visOk = typeof nose.visibility !== 'number' || nose.visibility >= 0.45;
+          if (!visOk || maskCenter < 0.42) {
+            return { hit: false, blocked: true, zone: 'head', dist };
+          }
+          return { hit: true, zone: 'head', color: this.sampleShirtColor(videoEl, lm), dist, headScreen: sN };
         }
+        if (dHead <= headR * 2.4) anyNear = true;
       }
 
       const pts = [sL, sR];
@@ -160,10 +215,68 @@ export class PoseDetector {
       const padX = Math.max(0.04, (maxX - minX) * 0.25);
       const padY = Math.max(0.04, (maxY - minY) * 0.12);
       if (0.5 >= minX - padX && 0.5 <= maxX + padX && 0.5 >= minY - padY && 0.5 <= maxY + padY) {
-        return { hit: true, zone: 'body', color: this.sampleShirtColor(videoEl, lm) };
+        const avgVis = ((ls.visibility ?? 1) + (rs.visibility ?? 1)) * 0.5;
+        if (avgVis < 0.45 || maskCenter < 0.42) {
+          return { hit: false, blocked: true, zone: 'body', dist };
+        }
+        return { hit: true, zone: 'body', color: this.sampleShirtColor(videoEl, lm), dist };
+      }
+      if (0.5 >= minX - padX * 2.8 && 0.5 <= maxX + padX * 2.8 && 0.5 >= minY - padY * 2.2 && 0.5 <= maxY + padY * 2.2) {
+        anyNear = true;
       }
     }
-    return { hit: false };
+    return { hit: false, near: anyNear };
+  }
+
+  /** Posición en pantalla (0..1) y distancia estimada de la primera persona visible (para trazadores entrantes). */
+  firstPersonScreen(videoEl) {
+    if (!this.poses.length || !videoEl || videoEl.readyState < 2) return null;
+    const m = this._coverMetrics(videoEl);
+    const lm = this.poses[0];
+    const ls = lm[11], rs = lm[12];
+    if (!ls || !rs) return null;
+    const sL = this._toScreen(ls, m);
+    const sR = this._toScreen(rs, m);
+    const shoulderDist = Math.hypot(sL.x - sR.x, sL.y - sR.y);
+    return {
+      x: (sL.x + sR.x) * 0.5,
+      y: (sL.y + sR.y) * 0.5,
+      dist: Math.min(18, Math.max(1.5, 0.45 / Math.max(shoulderDist, 0.05))),
+    };
+  }
+
+  /** Captura una foto liviana (JPEG 320x180 < 20 KB) del instante del impacto para la Killcam. */
+  captureKillcam(videoEl, zone = 'body') {
+    if (!videoEl || videoEl.readyState < 2) return null;
+    try {
+      const w = this.killCanvas.width;
+      const h = this.killCanvas.height;
+      const vw = videoEl.videoWidth || 1280;
+      const vh = videoEl.videoHeight || 720;
+      const scale = Math.max(w / vw, h / vh);
+      const dw = vw * scale;
+      const dh = vh * scale;
+      const ctx = this.killCtx;
+      ctx.drawImage(videoEl, (w - dw) / 2, (h - dh) / 2, dw, dh);
+      // Mira y sello de impacto
+      ctx.strokeStyle = zone === 'head' ? '#ff3838' : '#ffd23f';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(w / 2, h / 2, 12, 0, Math.PI * 2);
+      ctx.moveTo(w / 2 - 18, h / 2); ctx.lineTo(w / 2 - 7, h / 2);
+      ctx.moveTo(w / 2 + 7, h / 2); ctx.lineTo(w / 2 + 18, h / 2);
+      ctx.moveTo(w / 2, h / 2 - 18); ctx.lineTo(w / 2, h / 2 - 7);
+      ctx.moveTo(w / 2, h / 2 + 7); ctx.lineTo(w / 2, h / 2 + 18);
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
+      ctx.fillRect(8, 8, zone === 'head' ? 128 : 94, 20);
+      ctx.fillStyle = zone === 'head' ? '#ff5050' : '#ffd23f';
+      ctx.font = 'bold 11px system-ui, sans-serif';
+      ctx.fillText(zone === 'head' ? 'KILLCAM · CABEZA' : 'KILLCAM', 14, 22);
+      return this.killCanvas.toDataURL('image/jpeg', 0.55);
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -193,18 +306,18 @@ export class PoseDetector {
     return null;
   }
 
-  /** Dibuja un marco táctico sutil sobre cada persona detectada. */
-  drawOverlay(ctx, videoEl, w, h) {
+  /** Dibuja marco táctico, indicador de cobertura y barra de vida sobre la cabeza del rival. */
+  drawOverlay(ctx, videoEl, w, h, rivalInfo = null, crossState = null) {
     ctx.clearRect(0, 0, w, h);
     if (!this.poses.length || !videoEl || videoEl.readyState < 2) return;
     const m = this._coverMetrics(videoEl);
 
-    ctx.strokeStyle = 'rgba(255, 210, 63, 0.75)';
-    ctx.lineWidth = 2;
+    const isHead = crossState?.hit && crossState.zone === 'head';
+    const isBlocked = !!crossState?.blocked;
 
-    for (const lm of this.poses) {
+    this.poses.forEach((lm, idx) => {
       const nose = lm[0], ls = lm[11], rs = lm[12], lh = lm[23], rh = lm[24];
-      if (!ls || !rs) continue;
+      if (!ls || !rs) return;
       const pts = [this._toScreen(ls, m), this._toScreen(rs, m)];
       if (nose) pts.push(this._toScreen(nose, m));
       if (lh) pts.push(this._toScreen(lh, m));
@@ -221,12 +334,49 @@ export class PoseDetector {
       const y1 = (minY - 0.06) * h, y2 = (maxY + 0.04) * h;
       const c = 14;
 
+      ctx.strokeStyle = isBlocked
+        ? 'rgba(180, 195, 210, 0.65)'
+        : isHead ? 'rgba(255, 64, 64, 0.9)' : 'rgba(255, 210, 63, 0.78)';
+      ctx.lineWidth = isHead ? 2.5 : 2;
+
       ctx.beginPath();
       ctx.moveTo(x1, y1 + c); ctx.lineTo(x1, y1); ctx.lineTo(x1 + c, y1);
       ctx.moveTo(x2 - c, y1); ctx.lineTo(x2, y1); ctx.lineTo(x2, y1 + c);
       ctx.moveTo(x1, y2 - c); ctx.lineTo(x1, y2); ctx.lineTo(x1 + c, y2);
       ctx.moveTo(x2 - c, y2); ctx.lineTo(x2, y2); ctx.lineTo(x2, y2 - c);
       ctx.stroke();
-    }
+
+      // Barra de vida y nombre flotante sobre la cabeza del rival (en 1v1 / duelo / primer objetivo)
+      if (idx === 0 && rivalInfo) {
+        const cx = (x1 + x2) * 0.5;
+        const barW = Math.min(120, Math.max(72, (x2 - x1) * 0.7));
+        const barH = 7;
+        const bx = cx - barW / 2;
+        const by = Math.max(58, y1 - 22);
+        const ratio = Math.max(0, Math.min(1, (rivalInfo.hp ?? 100) / (rivalInfo.maxHp || 100)));
+
+        ctx.fillStyle = 'rgba(8, 12, 18, 0.78)';
+        ctx.fillRect(bx - 2, by - 16, barW + 4, barH + 20);
+        ctx.fillStyle = rivalInfo.role === 'zombie' ? '#8cff40' : '#ffffff';
+        ctx.font = 'bold 11px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        const label = (rivalInfo.role === 'zombie' ? '🧟 ' : '') + (rivalInfo.name || 'Rival');
+        ctx.fillText(label, cx, by - 5);
+
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
+        ctx.fillRect(bx, by, barW, barH);
+        ctx.fillStyle = ratio > 0.5 ? '#36d26b' : ratio > 0.25 ? '#ffd23f' : '#ff3535';
+        ctx.fillRect(bx, by, barW * ratio, barH);
+      }
+
+      if (idx === 0 && isBlocked) {
+        ctx.fillStyle = 'rgba(10, 14, 20, 0.75)';
+        ctx.fillRect(w / 2 - 48, h / 2 + 22, 96, 20);
+        ctx.fillStyle = '#c8d6e5';
+        ctx.font = 'bold 11px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('CUBIERTO', w / 2, h / 2 + 36);
+      }
+    });
   }
 }

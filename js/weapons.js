@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { roundedBox, createEnvTexture, setupRenderer, surfaceTex, latheGeo, applyRim, glowTexture } from './gfx.js';
+import { cloneWeaponGLB } from './models.js';
 
 /**
  * slot: 'primary' (arma principal) o 'secondary' (secundaria, se cambia con el botón ⇄).
@@ -214,13 +215,82 @@ function addSupportHand(parent, x, y, z) {
   parent.add(hand);
 }
 
+/** Posiciones de manos tácticas y brillos de mira para los modelos GLB exportados desde Blender. */
+const GLB_HAND_SPEC = {
+  pistola:       { main: [0, -0.058, 0.052, -0.25], glows: [[0x4cff88, 0, 0.023, -0.075, 0.012, 'slide']] },
+  revolver:      { main: [0, -0.055, 0.062, -0.35], glows: [[0xff6620, 0, 0.043, -0.188, 0.012, 'root']] },
+  subfusil:      { main: [0, -0.068, 0.022, -0.22], support: [-0.008, -0.026, -0.155], glows: [[0xff2a2a, 0, 0.062, -0.02, 0.011, 'root']] },
+  rifle:         { main: [0, -0.076, 0.032, -0.28], support: [-0.008, -0.024, -0.23], glows: [[0xff2a2a, 0, 0.073, -0.04, 0.012, 'root'], [0x4cff88, 0, 0.058, -0.452, 0.01, 'root']] },
+  escopeta:      { main: [0, -0.058, 0.072, -0.40], supportPump: [-0.006, -0.016, 0.0], glows: [[0xffaa30, 0, 0.039, -0.598, 0.012, 'root']] },
+  francotirador: { main: [0, -0.068, 0.042, -0.30], support: [-0.008, -0.022, -0.24], glows: [[0x40e8ff, 0, 0.088, -0.02, 0.01, 'root']] },
+};
+
 /**
- * Construye el modelo 3D del arma.
+ * Construye el modelo 3D del arma (usa el modelo GLB de Blender si ya cargó, o fallback procedural).
  * El arma apunta hacia -Z.
  */
-export function buildWeaponModel(id, withHand = true) {
+export function buildWeaponModel(id, withHand = true, skinKey = 'tactico', dualLeft = false) {
   const M = mats();
   const g = new THREE.Group();
+
+  if (id === 'dobles') {
+    const right = buildWeaponModel('pistola', withHand, skinKey, false);
+    const left = buildWeaponModel('pistola', false, skinKey, true);
+    if (withHand) addGlovedHand(left.group, 0, -0.058, 0.052, -0.25, true);
+
+    right.group.position.set(0.04, 0, 0);
+    left.group.position.set(-0.46, 0.005, 0.01);
+    left.group.rotation.y = -0.12;
+    g.add(right.group, left.group);
+    g.traverse(o => { if (o.isMesh) { o.renderOrder = 10; o.castShadow = false; } });
+    return {
+      group: g, muzzle: right.muzzle, slide: right.slide, pump: null, ejectPort: right.ejectPort,
+      muzzle2: left.muzzle, slide2: left.slide, ejectPort2: left.ejectPort,
+      hammer: right.hammer, hammer2: left.hammer,
+    };
+  }
+
+  const glb = cloneWeaponGLB(id, skinKey, dualLeft);
+  if (glb) {
+    g.add(glb.group);
+    const spec = GLB_HAND_SPEC[id];
+    if (spec) {
+      if (withHand && spec.main) {
+        const [hx, hy, hz, rx] = spec.main;
+        addGlovedHand(g, hx, hy, hz, rx, dualLeft);
+      }
+      if (withHand && spec.support) {
+        const [sx, sy, sz] = spec.support;
+        addSupportHand(g, sx, sy, sz);
+      }
+      if (withHand && spec.supportPump && glb.pump) {
+        const [sx, sy, sz] = spec.supportPump;
+        addSupportHand(glb.pump, sx, sy, sz);
+      }
+      if (spec.glows) {
+        for (const [col, gx, gy, gz, sz, target] of spec.glows) {
+          const parent = target === 'slide' && glb.slide ? glb.slide : glb.group;
+          fiberGlow(parent, col, gx, gy, gz, sz);
+        }
+      }
+    }
+    g.traverse(o => {
+      if (o.isMesh) {
+        o.renderOrder = 10;
+        o.castShadow = false;
+      }
+    });
+    return {
+      group: g,
+      muzzle: glb.muzzle,
+      slide: glb.slide,
+      pump: glb.pump,
+      ejectPort: glb.ejectPort,
+      bolt: glb.bolt,
+      hammer: glb.hammer,
+    };
+  }
+
   const muzzle = new THREE.Object3D();
   const ejectPort = new THREE.Object3D();
   let slide = null;
@@ -487,25 +557,6 @@ export function buildWeaponModel(id, withHand = true) {
     muzzle.position.set(0, 0.018, -0.205);
     ejectPort.position.set(0.02, 0.01, 0.0);
     if (withHand) addGlovedHand(g, 0, -0.055, 0.062, -0.35);
-  } else if (id === 'dobles') {
-    const right = buildWeaponModel('pistola', withHand);
-    const left = buildWeaponModel('pistola', false);
-    // Personalizar pistola izquierda con acentos cian y mano espejada
-    left.group.traverse(o => {
-      if (o.isMesh && o.material === M.accent) o.material = M.cyanAccent;
-    });
-    if (withHand) addGlovedHand(left.group, 0, -0.058, 0.052, -0.25, true);
-
-    right.group.position.set(0.04, 0, 0);
-    left.group.position.set(-0.46, 0.005, 0.01);
-    left.group.rotation.y = -0.12;
-    g.add(right.group, left.group);
-    g.traverse(o => { if (o.isMesh) { o.renderOrder = 10; o.castShadow = false; } });
-    return {
-      group: g, muzzle: right.muzzle, slide: right.slide, pump: null, ejectPort: right.ejectPort,
-      muzzle2: left.muzzle, slide2: left.slide, ejectPort2: left.ejectPort,
-      hammer: right.hammer, hammer2: left.hammer,
-    };
   } else {
     // Escopeta con banda ventilada, escudo térmico y madera veteada
     g.add(rbox(0.048, 0.064, 0.225, M.metal, 0, 0, -0.02, 0.005));
@@ -566,7 +617,7 @@ export function buildWeaponModel(id, withHand = true) {
 }
 
 /** Dibuja una miniatura de cada arma para el menú. */
-export function renderWeaponPreviews(canvases) {
+export function renderWeaponPreviews(canvases, skinKey = 'tactico') {
   const r = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
   r.setPixelRatio(Math.min(window.devicePixelRatio, 2));
   setupRenderer(r);
@@ -586,7 +637,7 @@ export function renderWeaponPreviews(canvases) {
   const cam = new THREE.PerspectiveCamera(28, w / h, 0.01, 10);
 
   for (const [id, canvas] of Object.entries(canvases)) {
-    const { group } = buildWeaponModel(id, false);
+    const { group } = buildWeaponModel(id, false, skinKey);
     group.rotation.set(0.06, Math.PI / 2 - 0.12, 0);
     const bbox = new THREE.Box3().setFromObject(group);
     const size = bbox.getSize(new THREE.Vector3());
