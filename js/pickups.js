@@ -110,7 +110,13 @@ export class Pickup {
 
     this.model = kind === 'grenade' ? buildGrenadeModel() : buildMedkitModel();
     this.model.position.y = 0.22;
-    if (kind === 'grenade') this.model.scale.setScalar(1.35);
+    if (kind === 'grenade') {
+      this.model.scale.setScalar(1.35);
+      // Franja de color para distinguir el tipo de granada en el piso
+      this.typeMat = new THREE.MeshBasicMaterial({ color, toneMapped: false });
+      const stripe = new THREE.Mesh(cachedGeo('gStripe', () => new THREE.TorusGeometry(0.064, 0.006, 6, 18).rotateX(Math.PI / 2)), this.typeMat);
+      this.model.add(stripe);
+    }
     root.add(this.model);
 
     // Baliza vertical aditiva
@@ -168,6 +174,15 @@ export class Pickup {
     scene.add(root);
   }
 
+  setGrenadeType(type) {
+    const colors = { frag: 0xff7a2a, flash: 0xf2f6ff, ice: 0x6fd6ff, fire: 0xff4510 };
+    const c = colors[type] || 0xff7a2a;
+    this.beamMat.color.setHex(c);
+    this.ringMat.color.setHex(c);
+    this.halo.material.color.setHex(c);
+    if (this.typeMat) this.typeMat.color.setHex(c);
+  }
+
   collect() {
     if (!this.alive || this.collecting) return;
     this.alive = false;
@@ -222,5 +237,6 @@ export class Pickup {
     this.ringMat.dispose();
     this.halo.material.dispose();
     this.hitMesh.material.dispose();
+    this.typeMat?.dispose();
   }
 }

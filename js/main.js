@@ -241,7 +241,7 @@ const online = new OnlineClient({
 let weapon = null;
 const weaponRig = new THREE.Group();
 camera.add(weaponRig);
-const recoil = { kick: 0, reloadDip: 0, pumpT: 0, swayX: 0, swayY: 0, prevYaw: 0, prevPitch: 0 };
+const recoil = { kick: 0, reloadDip: 0, pumpT: 0, boltT: 0, hammerT: 0, swayX: 0, swayY: 0, prevYaw: 0, prevPitch: 0 };
 
 let xrSession = null;
 let hitTestSource = null;
@@ -1034,9 +1034,11 @@ function equipWeapon(id) {
   weaponRig.add(m.group);
   weapon = {
     id, stats, group: m.group, muzzle: m.muzzle, slide: m.slide, pump: m.pump, ejectPort: m.ejectPort,
+    bolt: m.bolt || null, hammer: m.hammer || null, hammer2: m.hammer2 || null,
     muzzle2: m.muzzle2 || null, slide2: m.slide2 || null, ejectPort2: m.ejectPort2 || null, alt: false,
     slideBaseZ: m.slide ? m.slide.position.z : 0,
     pumpBaseZ: m.pump ? m.pump.position.z : 0,
+    boltBaseZ: m.bolt ? m.bolt.position.z : 0,
     flash: fx.createMuzzleFlash(m.muzzle),
     flash2: m.muzzle2 ? fx.createMuzzleFlash(m.muzzle2) : null,
   };
@@ -1267,7 +1269,10 @@ function spawnPickup(kind = 'grenade', pos = null) {
   p.y = currentFloorY();
 
   const pickup = new Pickup(scene, p, kind);
-  if (kind === 'grenade') pickup.gtype = randomGrenadeType();
+  if (kind === 'grenade') {
+    pickup.gtype = randomGrenadeType();
+    pickup.setGrenadeType(pickup.gtype);
+  }
   state.pickups.push(pickup);
   if (kind === 'grenade' && !state.firstGrenadeShown) {
     state.firstGrenadeShown = true;
@@ -1807,11 +1812,11 @@ function tryFire() {
         r.head = r.head || part === 'head';
         results.set(enemy, r);
         lastPoint = hit.point;
-        fx.impact(hit.point, enemy.frozen ? 0xbff0ff : part === 'head' ? 0xff4040 : 0xffd080);
+        fx.impact(hit.point, enemy.frozen ? 0xbff0ff : part === 'head' ? 0xff4040 : 0xffd080, 0.22, part === 'head');
         if (hitEnemies.size >= pierce) break;
       }
       if (lastPoint) {
-        fx.tracer(muzzlePos, lastPoint, w.scope ? 0xfff2c0 : 0xffe08a, w.scope ? 0.012 : null);
+        fx.tracer(muzzlePos, lastPoint, w.scope ? 0xfff2c0 : 0xffe08a, w.scope ? 0.022 : 0.015);
         if (boomed) break;
       } else {
         fx.tracer(muzzlePos, tmpV.copy(camPos).addScaledVector(dir, 25));
@@ -1839,7 +1844,11 @@ function tryFire() {
 
   sfx[w.sound]();
   vibrate(w.pellets > 1 ? 40 : 15);
-  fx.showMuzzleFlash(leftHand ? weapon.flash2 : weapon.flash, w.pellets > 1 || w.scope ? 0.22 : 0.14);
+  fx.showMuzzleFlash(
+    leftHand ? weapon.flash2 : weapon.flash,
+    w.pellets > 1 || w.scope ? 0.22 : weapon.id === 'subfusil' ? 0.09 : 0.14,
+    weapon.id === 'subfusil' ? 0x99d8ff : 0xffffff
+  );
   fx.shake = Math.max(fx.shake, w.pellets > 1 ? 0.25 : 0.08);
   recoil.kick = Math.min(recoil.kick + w.recoil, 0.25);
 
@@ -1848,9 +1857,12 @@ function tryFire() {
     setTimeout(() => { if (weapon?.id === 'escopeta') ejectShell(right, up, 0xcc2222); }, 220);
   } else if (weapon.id === 'revolver') {
     weapon.slide.rotation.z += Math.PI / 3; // gira el tambor; los casquillos salen al recargar
+    recoil.hammerT = 0.14;
   } else if (weapon.id === 'francotirador') {
-    setTimeout(() => { if (weapon?.id === 'francotirador') ejectShell(right, up, 0xc9a14a); }, 550);
+    recoil.boltT = 0.45;
+    setTimeout(() => { if (weapon?.id === 'francotirador') ejectShell(right, up, 0xc9a14a); }, 340);
   } else {
+    if (weapon.hammer || weapon.hammer2) recoil.hammerT = 0.1;
     ejectShell(right, up, 0xc9a14a, leftHand);
   }
 
@@ -2670,20 +2682,46 @@ function loop(time, frame) {
     const xrShakeY = renderer.xr.isPresenting ? (Math.random() - 0.5) * 0.02 * fx.shake : 0;
 
     weapon.group.position.set(
-      recoil.swayX + xrShakeX,
-      bob - recoil.reloadDip * 0.12 + recoil.swayY + xrShakeY,
-      recoil.kick * 0.6
+      recoil.swayX + xrShakeX + recoil.reloadDip * 0.03,
+      bob - recoil.reloadDip * 0.13 + recoil.swayY + xrShakeY,
+      recoil.kick * 0.6 + recoil.reloadDip * 0.04
     );
     weapon.group.rotation.set(
-      recoil.kick * 2.2 - recoil.reloadDip * 0.6,
-      recoil.swayX * 1.2,
-      recoil.reloadDip * 0.5 - recoil.swayX * 1.5
+      recoil.kick * 2.2 - recoil.reloadDip * 0.55,
+      recoil.swayX * 1.2 + recoil.reloadDip * 0.25,
+      recoil.reloadDip * 0.58 - recoil.swayX * 1.5
     );
 
     if (weapon.slide && weapon.id !== 'revolver') {
       const kickR = weapon.stats.dual ? (weapon.alt ? 0.3 : 1) : 1;
       weapon.slide.position.z = weapon.slideBaseZ + recoil.kick * 0.25 * kickR;
       if (weapon.slide2) weapon.slide2.position.z = weapon.slideBaseZ + recoil.kick * 0.25 * (weapon.alt ? 1 : 0.3);
+    }
+    if (weapon.bolt) {
+      if (weapon.id === 'francotirador') {
+        if (recoil.boltT > 0) {
+          recoil.boltT = Math.max(0, recoil.boltT - dt);
+          const bp = 1 - recoil.boltT / 0.45;
+          const lift = Math.sin(bp * Math.PI);
+          const pull = bp > 0.2 && bp < 0.85 ? Math.sin(((bp - 0.2) / 0.65) * Math.PI) : 0;
+          weapon.bolt.rotation.z = -lift * 0.9;
+          weapon.bolt.position.z = weapon.boltBaseZ + pull * 0.055;
+        } else {
+          weapon.bolt.rotation.z = 0;
+          weapon.bolt.position.z = weapon.boltBaseZ;
+        }
+      } else {
+        weapon.bolt.position.z = weapon.boltBaseZ + recoil.kick * 0.28;
+      }
+    }
+    if (recoil.hammerT > 0) {
+      recoil.hammerT = Math.max(0, recoil.hammerT - dt);
+      const hRot = -0.5 - Math.sin((1 - recoil.hammerT / 0.14) * Math.PI) * 0.5;
+      if (weapon.hammer) weapon.hammer.rotation.x = hRot;
+      if (weapon.hammer2) weapon.hammer2.rotation.x = hRot;
+    } else {
+      if (weapon.hammer) weapon.hammer.rotation.x = -0.5;
+      if (weapon.hammer2) weapon.hammer2.rotation.x = -0.5;
     }
     if (weapon.pump && recoil.pumpT > 0) {
       recoil.pumpT = Math.max(0, recoil.pumpT - dt);
@@ -2782,9 +2820,12 @@ function updateAdaptiveResolution(dt) {
 function prewarmShaders() {
   const tmp = new THREE.Group();
   scene.add(tmp);
-  const types = ['jefe', 'zombi', 'escupidor', 'vampiro', 'murcielago', 'arana', 'aranaLaser'];
-  const list = types.map((t, i) => new Enemy(tmp, new THREE.Vector3(i - 3, 0, -6), { type: t }));
-  for (const e of list) for (const h of e.halos) h.visible = true;
+  const types = ['jefe', 'fantasma', 'zombi', 'escupidor', 'tanque', 'abominacion', 'vampiro', 'conde', 'murcielago', 'arana', 'aranaLaser', 'reina'];
+  const list = types.map((t, i) => new Enemy(tmp, new THREE.Vector3(i - 5, 0, -6), { type: t }));
+  for (const e of list) {
+    for (const h of e.halos) h.visible = true;
+    if (e.attackHalos) for (const ah of e.attackHalos) ah.visible = true;
+  }
   const pk = [new Pickup(tmp, new THREE.Vector3(0, 0, -4), 'grenade'), new Pickup(tmp, new THREE.Vector3(1, 0, -4), 'medkit')];
   const prevShadow = shadowCatcher.visible;
   shadowCatcher.visible = true;

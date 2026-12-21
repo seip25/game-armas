@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { glowTexture } from './gfx.js';
+import { glowTexture, latheGeo } from './gfx.js';
 import { ParticleSystem } from './particles.js';
 
 function starTexture() {
@@ -56,13 +56,87 @@ function scorchTexture() {
   const c = document.createElement('canvas');
   c.width = c.height = 128;
   const g = c.getContext('2d');
-  const grd = g.createRadialGradient(64, 64, 8, 64, 64, 62);
-  grd.addColorStop(0, 'rgba(10,10,12,0.9)');
-  grd.addColorStop(0.55, 'rgba(18,16,14,0.55)');
+  const grd = g.createRadialGradient(64, 64, 6, 64, 64, 60);
+  grd.addColorStop(0, 'rgba(6,6,8,0.95)');
+  grd.addColorStop(0.45, 'rgba(16,14,12,0.65)');
   grd.addColorStop(1, 'rgba(0,0,0,0)');
   g.fillStyle = grd;
   g.fillRect(0, 0, 128, 128);
+  // Rayos radiales de hollín
+  g.translate(64, 64);
+  for (let i = 0; i < 14; i++) {
+    g.save();
+    g.rotate((i / 14) * Math.PI * 2 + (i % 3) * 0.15);
+    g.fillStyle = 'rgba(10,10,12,0.35)';
+    g.beginPath();
+    g.moveTo(-4, 10);
+    g.lineTo(0, 48 + (i % 4) * 4);
+    g.lineTo(4, 10);
+    g.closePath();
+    g.fill();
+    g.restore();
+  }
   return new THREE.CanvasTexture(c);
+}
+
+function axialFlashTexture() {
+  const c = document.createElement('canvas');
+  c.width = 128; c.height = 64;
+  const g = c.getContext('2d');
+  const grd = g.createLinearGradient(0, 32, 128, 32);
+  grd.addColorStop(0, 'rgba(255,255,255,1)');
+  grd.addColorStop(0.35, 'rgba(255,195,90,0.85)');
+  grd.addColorStop(1, 'rgba(255,100,20,0)');
+  g.fillStyle = grd;
+  g.beginPath();
+  g.moveTo(0, 26);
+  g.quadraticCurveTo(55, 4, 128, 32);
+  g.quadraticCurveTo(55, 60, 0, 38);
+  g.closePath();
+  g.fill();
+  return new THREE.CanvasTexture(c);
+}
+
+function tracerTexture() {
+  const c = document.createElement('canvas');
+  c.width = 32; c.height = 64;
+  const g = c.getContext('2d');
+  const grd = g.createLinearGradient(0, 0, 32, 0);
+  grd.addColorStop(0, 'rgba(255,255,255,0)');
+  grd.addColorStop(0.3, 'rgba(255,255,255,0.65)');
+  grd.addColorStop(0.5, 'rgba(255,255,255,1)');
+  grd.addColorStop(0.7, 'rgba(255,255,255,0.65)');
+  grd.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = grd;
+  g.fillRect(0, 0, 32, 64);
+  return new THREE.CanvasTexture(c);
+}
+
+function makeCrossTracerGeo() {
+  const p1 = new THREE.PlaneGeometry(1, 1);
+  p1.rotateX(Math.PI / 2);
+  p1.translate(0, 0, 0.5);
+  const p2 = new THREE.PlaneGeometry(1, 1);
+  p2.rotateX(Math.PI / 2);
+  p2.rotateZ(Math.PI / 2);
+  p2.translate(0, 0, 0.5);
+  const geo = new THREE.BufferGeometry();
+  const pos1 = p1.attributes.position.array, pos2 = p2.attributes.position.array;
+  const uv1 = p1.attributes.uv.array, uv2 = p2.attributes.uv.array;
+  const idx1 = p1.index.array, idx2 = p2.index.array;
+  const pos = new Float32Array(pos1.length + pos2.length);
+  pos.set(pos1, 0); pos.set(pos2, pos1.length);
+  const uv = new Float32Array(uv1.length + uv2.length);
+  uv.set(uv1, 0); uv.set(uv2, uv1.length);
+  const idx = [];
+  for (const i of idx1) idx.push(i);
+  const off = pos1.length / 3;
+  for (const i of idx2) idx.push(i + off);
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  geo.setIndex(idx);
+  p1.dispose(); p2.dispose();
+  return geo;
 }
 
 function beamTexture() {
@@ -107,19 +181,25 @@ export class FX {
     this.smokeTex = smokeTexture();
     this.scorchTex = scorchTexture();
     this.beamTex = beamTexture();
+    this.axialTex = axialFlashTexture();
+    this.tracerTex = tracerTexture();
 
     this.sparks = new ParticleSystem(scene, { max: 1200, blending: THREE.AdditiveBlending, texture: this.glowTex, pixelRatio });
     this.smoke = new ParticleSystem(scene, { max: 600, blending: THREE.NormalBlending, texture: this.smokeTex, pixelRatio });
 
-    this.tracerGeo = new THREE.BoxGeometry(1, 1, 1);
-    this.tracerGeo.translate(0, 0, 0.5);
+    this.tracerGeo = makeCrossTracerGeo();
     this.ringGeo = new THREE.RingGeometry(0.8, 1.0, 48);
     this.ringGeo.rotateX(-Math.PI / 2);
+    this.sphereGeo = new THREE.SphereGeometry(1, 20, 14);
     this.planeGeo = new THREE.PlaneGeometry(1, 1);
     this.planeGeo.rotateX(-Math.PI / 2);
+    this.axialPlaneGeo = new THREE.PlaneGeometry(0.24, 0.11);
     this.beamGeo = new THREE.CylinderGeometry(0.45, 0.45, 3, 24, 1, true);
     this.beamGeo.translate(0, 1.5, 0);
-    this.shellGeo = new THREE.CylinderGeometry(0.004, 0.004, 0.018, 8);
+    this.shellGeo = latheGeo('shellVaina', [
+      [0, -0.009], [0.0048, -0.009], [0.0048, -0.007], [0.004, -0.006],
+      [0.004, 0.005], [0.003, 0.007], [0.003, 0.011], [0, 0.011],
+    ], 10);
     this.shellGeo.rotateZ(Math.PI / 2);
 
     this.items = [];
@@ -129,7 +209,8 @@ export class FX {
     // ---- Pools
     this.pools = {};
     this._makePool('tracer', 64, () => new THREE.Mesh(this.tracerGeo, new THREE.MeshBasicMaterial({
-      color: 0xffffff, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false,
+      map: this.tracerTex, color: 0xffffff, transparent: true, opacity: 0.95,
+      blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, toneMapped: false,
     })));
     this._makePool('sprite', 96, () => new THREE.Sprite(new THREE.SpriteMaterial({
       map: this.glowTex, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true,
@@ -137,6 +218,10 @@ export class FX {
     this._makePool('ring', 12, () => new THREE.Mesh(this.ringGeo, new THREE.MeshBasicMaterial({
       color: 0xffffff, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false,
       side: THREE.DoubleSide, toneMapped: false,
+    })));
+    this._makePool('shockSphere', 6, () => new THREE.Mesh(this.sphereGeo, new THREE.MeshBasicMaterial({
+      color: 0xffffff, transparent: true, opacity: 0.45, blending: THREE.AdditiveBlending, depthWrite: false,
+      toneMapped: false,
     })));
     this._makePool('scorch', 8, () => new THREE.Mesh(this.planeGeo, new THREE.MeshBasicMaterial({
       map: this.scorchTex, transparent: true, opacity: 0.6, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2,
@@ -252,29 +337,61 @@ export class FX {
     core.visible = false;
     core.renderOrder = 21;
     muzzle.add(core);
-    return { sprite, core, muzzle, t: 0 };
+
+    // 2 planos axiales cruzados para el fogonazo volumétrico 3D
+    const axial = new THREE.Group();
+    const axialMat = new THREE.MeshBasicMaterial({
+      map: this.axialTex, color: 0xffffff, blending: THREE.AdditiveBlending,
+      depthWrite: false, depthTest: false, transparent: true, side: THREE.DoubleSide, toneMapped: false,
+    });
+    for (const rx of [0, Math.PI / 2]) {
+      const p = new THREE.Mesh(this.axialPlaneGeo, axialMat);
+      p.rotation.y = Math.PI / 2;
+      p.rotation.x = rx;
+      p.position.z = -0.11;
+      p.renderOrder = 19;
+      axial.add(p);
+    }
+    axial.visible = false;
+    muzzle.add(axial);
+
+    return { sprite, core, axial, axialMat, muzzle, t: 0 };
   }
 
   disposeMuzzleFlash(flash) {
     if (!flash) return;
     flash.sprite.removeFromParent();
     flash.core.removeFromParent();
+    flash.axial?.removeFromParent();
     flash.sprite.material.dispose();
     flash.core.material.dispose();
+    flash.axialMat?.dispose();
   }
 
-  showMuzzleFlash(flash, size = 0.14) {
+  showMuzzleFlash(flash, size = 0.14, color = 0xffffff) {
     flash.t = 0.055;
     flash.sprite.visible = true;
     flash.core.visible = true;
     flash.sprite.scale.setScalar(size * (0.85 + Math.random() * 0.5));
     flash.core.scale.setScalar(size * 0.65);
     flash.sprite.material.rotation = Math.random() * Math.PI * 2;
+    if (flash.axial) {
+      flash.axial.visible = true;
+      flash.axialMat.color.setHex(color);
+      flash.axial.scale.setScalar(size / 0.14);
+      flash.axial.rotation.z = Math.random() * Math.PI;
+    }
 
     flash.muzzle.getWorldPosition(tmpV);
-    this.flashLight(tmpV, 0xffb060, 6, 4, 0.07);
+    this.flashLight(tmpV, color === 0xffffff ? 0xffb060 : color, 6, 4, 0.07);
 
     flash.muzzle.getWorldDirection(tmpDir).negate();
+    for (let i = 0; i < 4; i++) {
+      tmpVel.x = tmpDir.x * (2.5 + Math.random() * 2.5) + (Math.random() - 0.5) * 0.8;
+      tmpVel.y = tmpDir.y * (2.5 + Math.random() * 2.5) + (Math.random() - 0.5) * 0.8;
+      tmpVel.z = tmpDir.z * (2.5 + Math.random() * 2.5) + (Math.random() - 0.5) * 0.8;
+      this.sparks.emit({ pos: tmpV, vel: tmpVel, color: 0xffd080, size: 0.025, sizeEnd: 0, life: 0.12 + Math.random() * 0.1 });
+    }
     for (let i = 0; i < 3; i++) {
       tmpVel.x = tmpDir.x * (0.3 + Math.random() * 0.4) + (Math.random() - 0.5) * 0.25;
       tmpVel.y = 0.2 + Math.random() * 0.25;
@@ -289,6 +406,7 @@ export class FX {
       if (flash.t <= 0) {
         flash.sprite.visible = false;
         flash.core.visible = false;
+        if (flash.axial) flash.axial.visible = false;
       }
     }
   }
@@ -306,28 +424,50 @@ export class FX {
   tracer(from, to, color = 0xffe08a, thickness = null) {
     const dist = from.distanceTo(to);
     if (dist < 0.02) return;
-    const w = thickness ?? 0.006;
+    const w = thickness ?? 0.016;
     const mesh = this._acquire('tracer');
     mesh.material.color.setHex(color);
     mesh.material.opacity = 0.95;
     mesh.position.copy(from);
     mesh.lookAt(to);
     mesh.scale.set(w, w, dist);
-    this._track(mesh, { life: 0.06, max: 0.06, kind: 'tracer' });
-    this._sprite(to, color, 0.08, 0.06);
+    this._track(mesh, { life: 0.07, max: 0.07, kind: 'tracer' });
+    this._sprite(to, color, 0.1, 0.07);
+
+    // Estela de aire en disparos potentes (francotirador)
+    if (w >= 0.02) {
+      for (let i = 1; i <= 5; i++) {
+        tmpV.lerpVectors(from, to, i / 6);
+        tmpVel.x = (Math.random() - 0.5) * 0.2; tmpVel.y = 0.15 + Math.random() * 0.2; tmpVel.z = (Math.random() - 0.5) * 0.2;
+        this.smoke.emit({ pos: tmpV, vel: tmpVel, color: 0xe8edf4, size: 0.04, sizeEnd: 0.18, life: 0.45, drag: 2, alphaStart: 0.22 });
+      }
+    }
   }
 
-  impact(point, color = 0xffd080, size = 0.2) {
-    this._sprite(point, color, size, 0.16);
-    const count = 8 + Math.floor(Math.random() * 6);
-    const sparkColor = color === 0xff4040 ? 0xff5040 : color;
+  impact(point, color = 0xffd080, size = 0.2, headshot = false) {
+    this._sprite(point, headshot ? 0xff4040 : color, size * (headshot ? 1.5 : 1), 0.18);
+    if (headshot) {
+      this._sprite(point, 0xffd23f, size * 0.9, 0.14);
+      const ring = this._acquire('ring');
+      ring.material.color.setHex(0xff5040);
+      ring.material.opacity = 0.9;
+      ring.position.copy(point);
+      ring.scale.setScalar(0.05);
+      this._track(ring, { life: 0.2, max: 0.2, kind: 'ring', radius: 0.55 });
+    }
+    const count = (headshot ? 15 : 8) + Math.floor(Math.random() * 6);
+    const sparkColor = headshot ? 0xff5040 : color;
     for (let i = 0; i < count; i++) {
       const a = Math.random() * Math.PI * 2;
-      const sp = 2 + Math.random() * 3;
+      const sp = (headshot ? 2.5 : 2) + Math.random() * 3.5;
       tmpVel.x = Math.cos(a) * sp * (0.4 + Math.random() * 0.6);
-      tmpVel.y = 1.0 + Math.random() * 3.0;
+      tmpVel.y = 1.0 + Math.random() * (headshot ? 4.0 : 3.0);
       tmpVel.z = Math.sin(a) * sp * (0.4 + Math.random() * 0.6);
-      this.sparks.emit({ pos: point, vel: tmpVel, color: sparkColor, size: 0.035, sizeEnd: 0, life: 0.25 + Math.random() * 0.25, gravity: 9.8 });
+      this.sparks.emit({
+        pos: point, vel: tmpVel,
+        color: headshot && i % 3 === 0 ? 0xffd23f : sparkColor,
+        size: headshot ? 0.045 : 0.035, sizeEnd: 0, life: 0.25 + Math.random() * 0.25, gravity: 9.8,
+      });
     }
   }
 
@@ -335,11 +475,16 @@ export class FX {
   blood(point, color = 0x8a0a0a, amount = 14, size = 0.05) {
     for (let i = 0; i < amount; i++) {
       const a = Math.random() * Math.PI * 2;
-      const sp = 1 + Math.random() * 2.5;
+      const sp = 1 + Math.random() * 2.8;
       tmpVel.x = Math.cos(a) * sp;
-      tmpVel.y = 0.5 + Math.random() * 2.5;
+      tmpVel.y = 0.5 + Math.random() * 2.8;
       tmpVel.z = Math.sin(a) * sp;
-      this.smoke.emit({ pos: point, vel: tmpVel, color, size, sizeEnd: size * 0.4, life: 0.35 + Math.random() * 0.35, gravity: 9.8, alphaStart: 0.95 });
+      this.smoke.emit({ pos: point, vel: tmpVel, color, size, sizeEnd: size * 0.35, life: 0.35 + Math.random() * 0.35, gravity: 9.8, alphaStart: 0.95 });
+    }
+    // Bruma carmesí corta
+    for (let i = 0; i < 3; i++) {
+      tmpVel.x = (Math.random() - 0.5) * 0.6; tmpVel.y = 0.2 + Math.random() * 0.5; tmpVel.z = (Math.random() - 0.5) * 0.6;
+      this.smoke.emit({ pos: point, vel: tmpVel, color, size: size * 2.4, sizeEnd: size * 4.2, life: 0.38, drag: 2.5, alphaStart: 0.4 });
     }
   }
 
@@ -398,6 +543,14 @@ export class FX {
     ring.position.set(pos.x, floorY + 0.03, pos.z);
     ring.scale.setScalar(0.1);
     this._track(ring, { life: 0.35, max: 0.35, kind: 'ring', radius });
+
+    // Onda de presión 3D
+    const sh = this._acquire('shockSphere');
+    sh.material.color.setHex(P.flash);
+    sh.material.opacity = 0.45;
+    sh.position.copy(pos);
+    sh.scale.setScalar(0.1);
+    this._track(sh, { life: 0.22, max: 0.22, kind: 'shockSphere', radius: radius * 1.15 });
 
     if (!P.scorch) return;
     const scorch = this._acquire('scorch');
@@ -512,6 +665,8 @@ export class FX {
     s.floorY = floorY;
     s.bounced = false;
     s.life = 1.2;
+    tmpVel.x = velocity.x * 0.15; tmpVel.y = 0.2; tmpVel.z = velocity.z * 0.15;
+    this.smoke.emit({ pos: worldPos, vel: tmpVel, color: 0xc8ccd2, size: 0.03, sizeEnd: 0.12, life: 0.35, drag: 2, alphaStart: 0.22 });
   }
 
   clear() {
@@ -582,6 +737,9 @@ export class FX {
       } else if (it.kind === 'ring') {
         o.scale.setScalar(0.1 + t * it.radius);
         o.material.opacity = k * 0.85;
+      } else if (it.kind === 'shockSphere') {
+        o.scale.setScalar(0.1 + t * it.radius);
+        o.material.opacity = k * 0.45;
       } else if (it.kind === 'scorch') {
         o.material.opacity = Math.min(0.6, k * 0.75);
       } else if (it.kind === 'beam') {

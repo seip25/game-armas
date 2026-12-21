@@ -2,6 +2,8 @@ import * as THREE from 'three';
 
 const geoCache = new Map();
 const glowCache = new Map();
+const surfaceCanvasCache = new Map();
+const surfaceTexCache = new Map();
 
 /** Configura el renderer con tone mapping ACES y sombras PCF. */
 export function setupRenderer(renderer) {
@@ -18,8 +20,8 @@ export function createEnvTexture(renderer) {
   const envScene = new THREE.Scene();
 
   const room = new THREE.Mesh(
-    new THREE.BoxGeometry(10, 6, 10),
-    new THREE.MeshStandardMaterial({ color: 0x7a8290, roughness: 0.85, side: THREE.BackSide })
+    new THREE.BoxGeometry(12, 8, 12),
+    new THREE.MeshStandardMaterial({ color: 0x3a4352, roughness: 0.9, side: THREE.BackSide })
   );
   envScene.add(room);
 
@@ -33,17 +35,21 @@ export function createEnvTexture(renderer) {
     envScene.add(m);
   };
 
-  panel(6, 6, new THREE.Color(1, 1, 1).multiplyScalar(6), [0, 2.95, 0], [Math.PI / 2, 0, 0]);
-  panel(4, 3, new THREE.Color(3, 1.6, 0.6), [4.95, 0.5, 0], [0, -Math.PI / 2, 0]);
-  panel(4, 3, new THREE.Color(0.6, 1.2, 3), [-4.95, 0.5, 0], [0, Math.PI / 2, 0]);
-  panel(5, 2.5, new THREE.Color(1.4, 1.5, 1.7), [0, 0.8, 4.95], [0, Math.PI, 0]);
-  panel(4, 2, new THREE.Color(1.0, 1.1, 1.3), [0, 0.8, -4.95], [0, 0, 0]);
+  // Softboxes de estudio con bordes definidos para reflejos nítidos en metales
+  panel(7, 7, new THREE.Color(1, 1, 1).multiplyScalar(7.5), [0, 3.92, 0], [Math.PI / 2, 0, 0]);
+  panel(6, 1.4, new THREE.Color(1, 0.98, 0.95).multiplyScalar(5.0), [0, 3.2, -4.5], [0.4, 0, 0]);
+  panel(4.5, 3.2, new THREE.Color(4.2, 2.0, 0.8), [5.92, 0.8, 0], [0, -Math.PI / 2, 0]);
+  panel(4.5, 3.2, new THREE.Color(0.7, 1.8, 4.0), [-5.92, 0.8, 0], [0, Math.PI / 2, 0]);
+  panel(5.5, 2.6, new THREE.Color(1.5, 1.65, 1.9), [0, 1.0, 5.92], [0, Math.PI, 0]);
+  panel(4.5, 2.2, new THREE.Color(1.1, 1.25, 1.5), [0, 1.0, -5.92], [0, 0, 0]);
+  // Rebote tenue en el piso para no dejar la parte inferior de los metales negra
+  panel(9, 9, new THREE.Color(0.35, 0.38, 0.45), [0, -3.92, 0], [-Math.PI / 2, 0, 0]);
 
-  const light = new THREE.PointLight(0xffffff, 20, 20);
-  light.position.set(0, 2, 0);
+  const light = new THREE.PointLight(0xffffff, 24, 24);
+  light.position.set(0, 2.5, 0);
   envScene.add(light);
 
-  const rt = pmrem.fromScene(envScene, 0.04);
+  const rt = pmrem.fromScene(envScene, 0.035);
   pmrem.dispose();
   envScene.traverse(o => {
     if (o.isMesh) { o.geometry.dispose(); o.material.dispose(); }
@@ -102,6 +108,145 @@ export function cachedGeo(key, factory) {
     geoCache.set(key, g);
   }
   return g;
+}
+
+/** Geometría de revolución (torno) cacheada a partir de pares [radio, y]. */
+export function latheGeo(key, points2D, seg = 16) {
+  return cachedGeo(key, () => new THREE.LatheGeometry(
+    points2D.map(([r, y]) => new THREE.Vector2(r, y)),
+    seg
+  ));
+}
+
+function makeSurfaceCanvas(kind) {
+  if (surfaceCanvasCache.has(kind)) return surfaceCanvasCache.get(kind);
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const g = c.getContext('2d');
+  const rand = mulberry32(kind.split('').reduce((a, ch) => a * 31 + ch.charCodeAt(0), 17));
+
+  if (kind === 'brushedMetal') {
+    g.fillStyle = '#808080';
+    g.fillRect(0, 0, 256, 256);
+    for (let y = 0; y < 256; y++) {
+      const v = 108 + Math.floor(rand() * 40);
+      g.fillStyle = `rgb(${v},${v},${v})`;
+      g.fillRect(0, y, 256, 1);
+    }
+    for (let i = 0; i < 600; i++) {
+      const x = rand() * 256, y = rand() * 256, w = 16 + rand() * 48;
+      const v = rand() < 0.5 ? 165 : 92;
+      g.fillStyle = `rgba(${v},${v},${v},0.28)`;
+      g.fillRect(x, y, w, 1);
+    }
+  } else if (kind === 'stippledPolymer') {
+    g.fillStyle = '#787878';
+    g.fillRect(0, 0, 256, 256);
+    for (let y = 0; y < 256; y += 4) {
+      for (let x = 0; x < 256; x += 4) {
+        const v = 85 + Math.floor(rand() * 90);
+        g.fillStyle = `rgb(${v},${v},${v})`;
+        g.fillRect(x + (y % 8 === 0 ? 0 : 2), y, 2, 2);
+      }
+    }
+  } else if (kind === 'woodColor' || kind === 'woodBump') {
+    const isColor = kind === 'woodColor';
+    g.fillStyle = isColor ? '#6e3f1f' : '#808080';
+    g.fillRect(0, 0, 256, 256);
+    for (let y = 0; y < 256; y += 2) {
+      const wave = Math.sin(y * 0.08) * 14 + Math.sin(y * 0.23) * 6;
+      const shade = 0.72 + rand() * 0.45 + Math.sin((y + wave) * 0.16) * 0.18;
+      if (isColor) {
+        const r = Math.min(255, Math.round(115 * shade));
+        const gr = Math.min(255, Math.round(66 * shade));
+        const b = Math.min(255, Math.round(32 * shade));
+        g.fillStyle = `rgb(${r},${gr},${b})`;
+      } else {
+        const v = Math.max(40, Math.min(220, Math.round(128 * shade)));
+        g.fillStyle = `rgb(${v},${v},${v})`;
+      }
+      g.fillRect(0, y, 256, 2);
+    }
+  } else if (kind === 'hexArmor') {
+    g.fillStyle = '#8a8a8a';
+    g.fillRect(0, 0, 256, 256);
+    g.strokeStyle = '#525252';
+    g.lineWidth = 2;
+    const r = 16, dx = r * 1.5, dy = r * Math.sqrt(3);
+    for (let row = -1; row < 12; row++) {
+      for (let col = -1; col < 14; col++) {
+        const cx = col * dx;
+        const cy = row * dy + (col % 2 ? dy / 2 : 0);
+        g.beginPath();
+        for (let i = 0; i < 6; i++) {
+          const a = (i * Math.PI) / 3;
+          const px = cx + Math.cos(a) * r;
+          const py = cy + Math.sin(a) * r;
+          if (i === 0) g.moveTo(px, py); else g.lineTo(px, py);
+        }
+        g.closePath();
+        g.stroke();
+      }
+    }
+  } else if (kind === 'zombieSkin') {
+    g.fillStyle = '#848880';
+    g.fillRect(0, 0, 256, 256);
+    for (let i = 0; i < 420; i++) {
+      const x = rand() * 256, y = rand() * 256, rad = 3 + rand() * 14;
+      const v = rand() < 0.5 ? 95 : 165;
+      g.fillStyle = `rgba(${v},${v + 6},${v},0.16)`;
+      g.beginPath(); g.arc(x, y, rad, 0, Math.PI * 2); g.fill();
+    }
+    g.strokeStyle = 'rgba(55,60,52,0.35)';
+    g.lineWidth = 1.2;
+    for (let i = 0; i < 36; i++) {
+      let x = rand() * 256, y = rand() * 256;
+      g.beginPath(); g.moveTo(x, y);
+      for (let s = 0; s < 5; s++) {
+        x += (rand() - 0.5) * 24; y += (rand() - 0.5) * 24;
+        g.lineTo(x, y);
+      }
+      g.stroke();
+    }
+  } else { // clothWeave
+    g.fillStyle = '#808080';
+    g.fillRect(0, 0, 256, 256);
+    for (let y = 0; y < 256; y += 3) {
+      const v = 105 + Math.floor(rand() * 45);
+      g.fillStyle = `rgba(${v},${v},${v},0.55)`;
+      g.fillRect(0, y, 256, 1);
+    }
+    for (let x = 0; x < 256; x += 3) {
+      const v = 105 + Math.floor(rand() * 45);
+      g.fillStyle = `rgba(${v},${v},${v},0.55)`;
+      g.fillRect(x, 0, 1, 256);
+    }
+  }
+
+  surfaceCanvasCache.set(kind, c);
+  return c;
+}
+
+function wrapSurfaceTex(kind, rx, ry, srgb = false) {
+  const key = `${kind},${rx},${ry},${srgb ? 1 : 0}`;
+  if (surfaceTexCache.has(key)) return surfaceTexCache.get(key);
+  const tex = new THREE.CanvasTexture(makeSurfaceCanvas(kind));
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(rx, ry);
+  if (srgb) tex.colorSpace = THREE.SRGBColorSpace;
+  surfaceTexCache.set(key, tex);
+  return tex;
+}
+
+/** Genera y cachea texturas PBR procedurales (metal, polímero, madera, armadura, piel, tela). */
+export function surfaceTex(kind, repeatX = 1, repeatY = 1) {
+  if (kind === 'woodGrain') {
+    return {
+      map: wrapSurfaceTex('woodColor', repeatX, repeatY, true),
+      bump: wrapSurfaceTex('woodBump', repeatX, repeatY, false),
+    };
+  }
+  return wrapSurfaceTex(kind, repeatX, repeatY, false);
 }
 
 // Una sola función compartida => todos los materiales con borde comparten el mismo programa GPU.
