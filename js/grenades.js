@@ -5,7 +5,7 @@ import { sfx } from './audio.js';
 
 /** Granada lanzada con física de rebote y temporizador de explosión. */
 export class Grenade {
-  constructor(scene, pos, vel, floorY = 0, fuse = 1.6, onExplode = null, ledColor = '255,60,40') {
+  constructor(scene, pos, vel, floorY = 0, fuse = 1.6, onExplode = null, ledColor = '255,60,40', type = 'frag') {
     this.scene = scene;
     this.vel = vel.clone();
     this.floorY = floorY;
@@ -18,7 +18,7 @@ export class Grenade {
     root.position.copy(pos);
     this.root = root;
 
-    this.model = buildGrenadeModel();
+    this.model = buildGrenadeModel(type);
     this.model.scale.setScalar(1.25);
     root.add(this.model);
 

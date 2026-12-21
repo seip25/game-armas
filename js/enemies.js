@@ -839,7 +839,14 @@ function buildSpider(e, cfg) {
 
 const BUILDERS = { robot: buildRobot, zombie: buildZombie, vampire: buildVampire, bat: buildBat, spider: buildSpider };
 
-/** Construye el enemigo desde su modelo GLB de Blender y le suma detalles únicos por subtipo. */
+const stdMatAO = (hex, metalness = 0.3, roughness = 0.6) =>
+  shared(`stdao${hex},${metalness},${roughness}`, () => new THREE.MeshStandardMaterial({ color: hex, metalness, roughness, vertexColors: true }));
+const clothMatAO = (hex, roughness = 0.92) =>
+  shared(`clthao${hex},${roughness}`, () => new THREE.MeshStandardMaterial({
+    color: hex, metalness: 0.0, roughness, bumpMap: surfaceTex('clothWeave', 2, 2), bumpScale: 0.003, vertexColors: true,
+  }));
+
+/** Construye el enemigo desde su modelo GLB de Blender (con AO horneado) y le suma detalles únicos por subtipo. */
 function tryBuildEnemyGLB(e, cfg) {
   const accentHex = cfg.accent ?? 0x29323d;
   const clothHex = cfg.cloth ?? 0x2a2e38;
@@ -853,31 +860,35 @@ function tryBuildEnemyGLB(e, cfg) {
   const matMap = {
     Mat_Main: e.mainMat,
     Mat_Eye: e.eyeMat,
-    Mat_Accent: accent,
-    Mat_Dark: darkMat(),
-    Mat_Joint: jointMat(),
-    Mat_Silver: silverJointMat(),
+    Mat_Accent: stdMatAO(accentHex, 0.48, 0.38),
+    Mat_Dark: stdMatAO(0x1c2128, 0.55, 0.5),
+    Mat_Joint: stdMatAO(0x3b424b, 0.75, 0.32),
+    Mat_Silver: stdMatAO(0x8894a2, 0.9, 0.25),
     Mat_Emissive: glow,
     Mat_Glass: visorGlassMat(),
-    Mat_Cloth: clothMat(clothHex, cfg.model === 'vampire' ? 0.65 : 0.94),
-    Mat_Pants: clothMat(pantsHex, 0.94),
-    Mat_Cape: shared(`cape${capeHex}`, () => new THREE.MeshStandardMaterial({
+    Mat_Cloth: clothMatAO(clothHex, cfg.model === 'vampire' ? 0.65 : 0.94),
+    Mat_Pants: clothMatAO(pantsHex, 0.94),
+    Mat_Cape: shared(`capeao${capeHex}`, () => new THREE.MeshStandardMaterial({
       color: capeHex, roughness: 0.55, metalness: 0.1,
-      bumpMap: surfaceTex('clothWeave', 2, 2), bumpScale: 0.0025, side: THREE.DoubleSide,
+      bumpMap: surfaceTex('clothWeave', 2, 2), bumpScale: 0.0025, side: THREE.DoubleSide, vertexColors: true,
     })),
-    Mat_Shirt: clothMat(0xe8e2dc, 0.72),
-    Mat_Gold: gold,
-    Mat_Hair: stdMat(cfg.model === 'vampire' ? 0x0c0a0e : 0x1d1a16, 0.15, 0.5),
-    Mat_Bone: bone,
-    Mat_Blood: stdMat(cfg.blood ?? 0x4a0505, 0.1, 0.3),
-    Mat_Claw: stdMat(0x6e0a14, 0.2, 0.35),
-    Mat_Wing: shared('batWing', () => new THREE.MeshStandardMaterial({ color: 0x3a2228, roughness: 0.8, metalness: 0.0, side: THREE.DoubleSide })),
-    Mat_EarIn: stdMat(0x5a2832, 0.0, 0.8),
-    Mat_Fang: stdMat(0xf0ece4, 0.0, 0.45),
+    Mat_Shirt: clothMatAO(0xe8e2dc, 0.72),
+    Mat_Gold: stdMatAO(0xd4aa42, 0.92, 0.25),
+    Mat_Hair: stdMatAO(cfg.model === 'vampire' ? 0x0c0a0e : 0x1d1a16, 0.15, 0.5),
+    Mat_Bone: stdMatAO(0xd8cfb8, 0.05, 0.72),
+    Mat_Blood: stdMatAO(cfg.blood ?? 0x4a0505, 0.1, 0.3),
+    Mat_Claw: stdMatAO(0x6e0a14, 0.2, 0.35),
+    Mat_Wing: shared('batWingAO', () => new THREE.MeshStandardMaterial({
+      color: 0x3a2228, roughness: 0.8, metalness: 0.0, side: THREE.DoubleSide, vertexColors: true,
+    })),
+    Mat_EarIn: stdMatAO(0x5a2832, 0.0, 0.8),
+    Mat_Fang: stdMatAO(0xf0ece4, 0.0, 0.45),
   };
 
   const glb = cloneEnemyGLB(cfg.model, matMap);
   if (!glb) return false;
+  e.mainMat.vertexColors = true;
+  e.mainMat.needsUpdate = true;
 
   const { root, nodes } = glb;
   const body = e.body;
@@ -1397,6 +1408,7 @@ export class Enemy {
       if (fx) {
         fx.mist(this.root.position, this.cfg.blood ?? 0x7a0010, this.topY * this.scale, 18);
         fx.impact(tmpV, this.cfg.emissive, 0.4 * this.scale);
+        fx.decal('blood', this.root.position, 1.0 * this.scale, floorY, 8.0);
       }
       return;
     }
@@ -1431,12 +1443,14 @@ export class Enemy {
     if (fx) {
       if (gore) {
         fx.blood(tmpV, this.cfg.blood ?? 0x5a0606, 26, 0.07 * this.scale);
+        fx.decal('blood', this.root.position, 1.15 * this.scale, floorY, 9.5);
         if (headshot) {
           this.head.getWorldPosition(tmpV2);
           fx.blood(tmpV2, this.cfg.blood ?? 0x5a0606, 18, 0.06);
         }
       } else {
         fx.impact(tmpV, this.cfg.emissive, 0.45 * this.scale);
+        fx.decal('oil', this.root.position, 1.05 * this.scale, floorY, 9.0);
         for (let i = 0; i < 6; i++) {
           fx.smoke.emit({
             pos: tmpV,
@@ -1511,6 +1525,53 @@ export class Enemy {
     }
 
     this._pulseHalos(now);
+
+    // Daño visual progresivo cuando el enemigo baja del 50 % de vida
+    if (this.alive && !this.showcase && this.state !== 'spawn' && this.hp < this.maxHp * 0.5 && ctx.fx) {
+      const dmgRatio = 1 - this.hp / (this.maxHp * 0.5);
+      const isMech = cfg.model === 'robot' || cfg.model === 'spider';
+      if (isMech) {
+        // Visor parpadeante + chispas eléctricas y humo oscuro
+        if (!this.telegraphing) {
+          this.eyeMat.emissiveIntensity = Math.sin(now * 28 + this.walkPhase) > -0.3 ? 2.4 : 0.4;
+        }
+        if (Math.random() < dt * (3.5 + dmgRatio * 6)) {
+          this.centerWorld(tmpV);
+          ctx.fx.sparks.emit({
+            pos: { x: tmpV.x + (Math.random() - 0.5) * 0.35, y: tmpV.y + (Math.random() - 0.3) * 0.4, z: tmpV.z + (Math.random() - 0.5) * 0.35 },
+            vel: { x: (Math.random() - 0.5) * 2.2, y: 1.0 + Math.random() * 1.5, z: (Math.random() - 0.5) * 2.2 },
+            color: Math.random() < 0.5 ? 0x60e8ff : 0xffd060, size: 0.045, sizeEnd: 0, life: 0.28, gravity: 9.8,
+          });
+        }
+        if (Math.random() < dt * (2.5 + dmgRatio * 4)) {
+          this.centerWorld(tmpV);
+          ctx.fx.smoke.emit({
+            pos: { x: tmpV.x, y: tmpV.y + 0.25 * this.scale, z: tmpV.z },
+            vel: { x: (Math.random() - 0.5) * 0.3, y: 0.65 + Math.random() * 0.5, z: (Math.random() - 0.5) * 0.3 },
+            color: 0x262a32, size: 0.14, sizeEnd: 0.48, life: 0.85, drag: 1.2, alphaStart: 0.42,
+          });
+        }
+      } else if (cfg.model === 'zombie') {
+        if (Math.random() < dt * (3.0 + dmgRatio * 4)) {
+          this.centerWorld(tmpV);
+          ctx.fx.smoke.emit({
+            pos: { x: tmpV.x + (Math.random() - 0.5) * 0.25, y: tmpV.y, z: tmpV.z + (Math.random() - 0.5) * 0.25 },
+            vel: { x: (Math.random() - 0.5) * 0.4, y: 0.2, z: (Math.random() - 0.5) * 0.4 },
+            color: cfg.blood ?? 0x5a0606, size: 0.045, sizeEnd: 0.02, life: 0.45, gravity: 9.8, alphaStart: 0.9,
+          });
+        }
+      } else {
+        // Vampiros y murciélagos: bruma oscura carmesí
+        if (Math.random() < dt * (3.0 + dmgRatio * 5)) {
+          this.centerWorld(tmpV);
+          ctx.fx.smoke.emit({
+            pos: { x: tmpV.x + (Math.random() - 0.5) * 0.3, y: tmpV.y, z: tmpV.z + (Math.random() - 0.5) * 0.3 },
+            vel: { x: (Math.random() - 0.5) * 0.4, y: 0.45 + Math.random() * 0.4, z: (Math.random() - 0.5) * 0.4 },
+            color: 0x450610, size: 0.15, sizeEnd: 0.45, life: 0.65, drag: 1.5, alphaStart: 0.45,
+          });
+        }
+      }
+    }
 
     if (this.hpGroup) {
       if (!this.isBoss && this.hpBarTimer > 0) this.hpBarTimer -= dt;

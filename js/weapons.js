@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { roundedBox, createEnvTexture, setupRenderer, surfaceTex, latheGeo, applyRim, glowTexture } from './gfx.js';
-import { cloneWeaponGLB } from './models.js';
+import { cloneWeaponGLB, clonePropGLB } from './models.js';
 
 /**
  * slot: 'primary' (arma principal) o 'secondary' (secundaria, se cambia con el botón ⇄).
@@ -141,8 +141,19 @@ function fiberGlow(parent, color, x, y, z, size = 0.013) {
   parent.add(s);
 }
 
-/** Mano enguantada táctica con nudillos, pulgar articulado, índice en gatillo y reloj LED. */
+/** Mano enguantada táctica (usa el modelo 3D de Blender si ya cargó, o fallback procedural). */
 function addGlovedHand(g, gx, gy, gz, rotX = -0.25, mirror = false) {
+  const glb = clonePropGLB('hand_right');
+  if (glb) {
+    const hand = new THREE.Group();
+    hand.position.set(gx, gy, gz);
+    hand.rotation.x = rotX;
+    if (mirror) hand.scale.x = -1;
+    hand.add(glb);
+    hand.traverse(o => { if (o.isMesh) { o.renderOrder = 10; o.castShadow = false; } });
+    g.add(hand);
+    return;
+  }
   const M = mats();
   const sgn = mirror ? -1 : 1;
 
@@ -191,8 +202,17 @@ function addGlovedHand(g, gx, gy, gz, rotX = -0.25, mirror = false) {
   g.add(hand);
 }
 
-/** Mano izquierda de soporte para armas largas (guardamanos / corredera pump). */
+/** Mano izquierda de soporte para armas largas (usa modelo 3D de Blender o fallback). */
 function addSupportHand(parent, x, y, z) {
+  const glb = clonePropGLB('hand_support');
+  if (glb) {
+    const hand = new THREE.Group();
+    hand.position.set(x, y, z);
+    hand.add(glb);
+    hand.traverse(o => { if (o.isMesh) { o.renderOrder = 10; o.castShadow = false; } });
+    parent.add(hand);
+    return;
+  }
   const M = mats();
   const hand = new THREE.Group();
   hand.position.set(x, y, z);
@@ -215,14 +235,53 @@ function addSupportHand(parent, x, y, z) {
   parent.add(hand);
 }
 
-/** Posiciones de manos tácticas y brillos de mira para los modelos GLB exportados desde Blender. */
+/** Mini display holográfico de balas montado en la parte trasera del arma. */
+function attachAmmoDisplay(parent, x, y, z, tiltX = -0.25) {
+  const c = document.createElement('canvas');
+  c.width = 64; c.height = 32;
+  const ctx = c.getContext('2d');
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const bezel = rbox(0.024, 0.014, 0.004, mats().darkMetal, x, y, z, 0.0015);
+  bezel.rotation.x = tiltX;
+  parent.add(bezel);
+  const screenMat = new THREE.MeshBasicMaterial({ map: tex, toneMapped: false, fog: false });
+  const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.020, 0.010), screenMat);
+  screen.position.set(0, 0, 0.0024);
+  bezel.add(screen);
+
+  let lastKey = '';
+  const update = (ammo, mag, reloading) => {
+    const txt = reloading ? 'REL' : String(ammo).padStart(2, '0');
+    const ratio = mag > 0 ? ammo / mag : 0;
+    const col = reloading ? '#ffaa30' : ratio <= 0.25 ? '#ff3838' : ratio <= 0.5 ? '#ffd23f' : '#38f2ff';
+    const key = txt + col;
+    if (key === lastKey) return;
+    lastKey = key;
+    ctx.fillStyle = '#050a12';
+    ctx.fillRect(0, 0, 64, 32);
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(2, 2, 60, 28);
+    ctx.fillStyle = col;
+    ctx.font = 'bold 20px monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(txt, 32, 17);
+    tex.needsUpdate = true;
+  };
+  update(12, 12, false);
+  return { update, dispose: () => { tex.dispose(); screenMat.dispose(); screen.geometry.dispose(); } };
+}
+
+/** Posiciones de manos tácticas, display de balas y brillos de mira para los modelos GLB exportados desde Blender. */
 const GLB_HAND_SPEC = {
-  pistola:       { main: [0, -0.058, 0.052, -0.25], glows: [[0x4cff88, 0, 0.023, -0.075, 0.012, 'slide']] },
+  pistola:       { main: [0, -0.058, 0.052, -0.25], display: [0, 0.020, 0.080, -0.12], glows: [[0x4cff88, 0, 0.023, -0.075, 0.012, 'slide']] },
   revolver:      { main: [0, -0.055, 0.062, -0.35], glows: [[0xff6620, 0, 0.043, -0.188, 0.012, 'root']] },
-  subfusil:      { main: [0, -0.068, 0.022, -0.22], support: [-0.008, -0.026, -0.155], glows: [[0xff2a2a, 0, 0.062, -0.02, 0.011, 'root']] },
-  rifle:         { main: [0, -0.076, 0.032, -0.28], support: [-0.008, -0.024, -0.23], glows: [[0xff2a2a, 0, 0.073, -0.04, 0.012, 'root'], [0x4cff88, 0, 0.058, -0.452, 0.01, 'root']] },
+  subfusil:      { main: [0, -0.068, 0.022, -0.22], support: [-0.008, -0.026, -0.155], display: [0, 0.036, 0.092, -0.18], parallaxDot: [0, 0.062, -0.045], glows: [[0xff2a2a, 0, 0.062, -0.02, 0.011, 'root']] },
+  rifle:         { main: [0, -0.076, 0.032, -0.28], support: [-0.008, -0.024, -0.23], display: [0, 0.040, 0.072, -0.18], parallaxDot: [0, 0.073, -0.085], glows: [[0xff2a2a, 0, 0.073, -0.04, 0.012, 'root'], [0x4cff88, 0, 0.058, -0.452, 0.01, 'root']] },
   escopeta:      { main: [0, -0.058, 0.072, -0.40], supportPump: [-0.006, -0.016, 0.0], glows: [[0xffaa30, 0, 0.039, -0.598, 0.012, 'root']] },
-  francotirador: { main: [0, -0.068, 0.042, -0.30], support: [-0.008, -0.022, -0.24], glows: [[0x40e8ff, 0, 0.088, -0.02, 0.01, 'root']] },
+  francotirador: { main: [0, -0.068, 0.042, -0.30], support: [-0.008, -0.022, -0.24], display: [0.026, 0.032, 0.048, -0.12], glows: [[0x40e8ff, 0, 0.088, -0.02, 0.01, 'root']] },
 };
 
 /**
@@ -246,7 +305,7 @@ export function buildWeaponModel(id, withHand = true, skinKey = 'tactico', dualL
     return {
       group: g, muzzle: right.muzzle, slide: right.slide, pump: null, ejectPort: right.ejectPort,
       muzzle2: left.muzzle, slide2: left.slide, ejectPort2: left.ejectPort,
-      hammer: right.hammer, hammer2: left.hammer,
+      hammer: right.hammer, hammer2: left.hammer, ammoDisplay: right.ammoDisplay || null,
     };
   }
 
@@ -254,6 +313,7 @@ export function buildWeaponModel(id, withHand = true, skinKey = 'tactico', dualL
   if (glb) {
     g.add(glb.group);
     const spec = GLB_HAND_SPEC[id];
+    let ammoDisplay = null;
     if (spec) {
       if (withHand && spec.main) {
         const [hx, hy, hz, rx] = spec.main;
@@ -266,6 +326,14 @@ export function buildWeaponModel(id, withHand = true, skinKey = 'tactico', dualL
       if (withHand && spec.supportPump && glb.pump) {
         const [sx, sy, sz] = spec.supportPump;
         addSupportHand(glb.pump, sx, sy, sz);
+      }
+      if (withHand && !dualLeft && spec.display) {
+        const [dx, dy, dz, rx] = spec.display;
+        ammoDisplay = attachAmmoDisplay(glb.group, dx, dy, dz, rx);
+      }
+      if (withHand && spec.parallaxDot) {
+        const [px, py, pz] = spec.parallaxDot;
+        fiberGlow(glb.group, 0xff2828, px, py, pz, 0.007);
       }
       if (spec.glows) {
         for (const [col, gx, gy, gz, sz, target] of spec.glows) {
@@ -288,6 +356,7 @@ export function buildWeaponModel(id, withHand = true, skinKey = 'tactico', dualL
       ejectPort: glb.ejectPort,
       bolt: glb.bolt,
       hammer: glb.hammer,
+      ammoDisplay,
     };
   }
 

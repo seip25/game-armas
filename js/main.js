@@ -4,7 +4,8 @@ import { Enemy, ENEMY_TYPES, THEMES, pickEnemyType, pickBossType } from './enemi
 import { FX } from './fx.js';
 import { LookController, requestOrientationPermission } from './look.js';
 import { initAudio, sfx, vibrate } from './audio.js';
-import { setupRenderer, createEnvTexture, createShadowCatcher, createArena, glowTexture } from './gfx.js';
+import { setupRenderer, createEnvTexture, CameraEnvProbe, createShadowCatcher, createArena, glowTexture } from './gfx.js';
+import { SelectiveBloom } from './bloom.js';
 import { Pickup } from './pickups.js';
 import { Grenade } from './grenades.js';
 import { PoseDetector } from './pose.js';
@@ -43,6 +44,7 @@ const ui = {
   lobbySettings: $('lobby-settings'), lobbyTheme: $('lobby-theme'), lobbyExtra: $('lobby-extra'),
   coopBoard: $('coop-board'), goRank: $('go-rank'),
   diffList: $('diff-list'), diffDesc: $('diff-desc'), lobbyDiff: $('lobby-diff'),
+  qualityList: $('quality-list'), qualityDesc: $('quality-desc'),
   swap: $('swap-btn'), swapName: $('swap-name'), scopeBtn: $('scope-btn'), scopeOverlay: $('scope-overlay'),
   grenadeTypes: $('grenade-types'), grenadeGhost: $('grenade-ghost'), blind: $('blind'), frost: $('frost'),
   skinList: $('skin-list'), skinDesc: $('skin-desc'),
@@ -65,8 +67,11 @@ const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.01, 100);
 scene.add(camera);
 
-scene.environment = createEnvTexture(renderer);
+const defaultEnv = createEnvTexture(renderer);
+scene.environment = defaultEnv;
 scene.environmentIntensity = 0.9;
+const envProbe = new CameraEnvProbe(renderer, defaultEnv);
+const bloom = new SelectiveBloom(renderer);
 
 const hemi = new THREE.HemisphereLight(0xffffff, 0x445566, 0.6);
 scene.add(hemi);
@@ -84,7 +89,11 @@ sun.shadow.bias = -0.0005;
 sun.shadow.normalBias = 0.02;
 scene.add(sun);
 scene.add(sun.target);
-camera.add(new THREE.PointLight(0xffffff, 0.5, 2));
+// Luz fija pegada a la cámara: en reposo da un leve relleno al arma y al disparar ilumina guantes/metal con el fogonazo
+const weaponFlashLight = new THREE.PointLight(0xffffff, 0.5, 2.4);
+camera.add(weaponFlashLight);
+let weaponFlashT = 0;
+let weaponHeat = 0;
 
 const fx = new FX(scene, renderer.getPixelRatio());
 const look = new LookController(camera, renderer.domElement);
@@ -453,6 +462,31 @@ for (const [key, d] of Object.entries(DIFFICULTIES)) {
 selectDifficulty(state.difficulty);
 ui.lobbyDiff.innerHTML = Object.entries(DIFFICULTIES).map(([k, d]) => `<option value="${k}">${d.name}</option>`).join('');
 ui.lobbyDiff.addEventListener('change', () => online.setRoomSettings({ difficulty: ui.lobbyDiff.value }));
+
+// ---- Calidad gráfica (Normal / Ultra con Bloom selectivo transparente)
+const QUALITIES = {
+  normal: { name: 'Normal', desc: 'Máximo rendimiento y batería en cualquier celular' },
+  ultra:  { name: 'Ultra · Bloom', desc: 'Halo luminoso real en visores, láseres, fogonazos y skin Neón' },
+};
+state.quality = QUALITIES[localStorage.getItem('ga_quality')] ? localStorage.getItem('ga_quality') : 'normal';
+function selectQuality(key) {
+  if (!QUALITIES[key]) return;
+  state.quality = key;
+  localStorage.setItem('ga_quality', key);
+  bloom.enabled = key === 'ultra';
+  ui.qualityList.querySelectorAll('.chip').forEach(b => b.classList.toggle('selected', b.dataset.quality === key));
+  ui.qualityDesc.textContent = QUALITIES[key].desc;
+}
+for (const [key, q] of Object.entries(QUALITIES)) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'chip';
+  b.dataset.quality = key;
+  b.textContent = q.name;
+  b.addEventListener('click', () => selectQuality(key));
+  ui.qualityList.append(b);
+}
+selectQuality(state.quality);
 
 // ---- Opciones de los modos contra bots (crear sala y lobby)
 const DURATION_OPTS = [[60, '1 minuto'], [120, '2 minutos'], [180, '3 minutos']];
@@ -1220,6 +1254,7 @@ function equipWeapon(id) {
     weaponRig.remove(weapon.group);
     fx.disposeMuzzleFlash(weapon.flash);
     if (weapon.flash2) fx.disposeMuzzleFlash(weapon.flash2);
+    weapon.ammoDisplay?.dispose();
   }
   const stats = WEAPONS[id] || WEAPONS.pistola;
   const m = buildWeaponModel(id, true, state.skin);
@@ -1228,6 +1263,7 @@ function equipWeapon(id) {
     id, stats, group: m.group, muzzle: m.muzzle, slide: m.slide, pump: m.pump, ejectPort: m.ejectPort,
     bolt: m.bolt || null, hammer: m.hammer || null, hammer2: m.hammer2 || null,
     muzzle2: m.muzzle2 || null, slide2: m.slide2 || null, ejectPort2: m.ejectPort2 || null, alt: false,
+    ammoDisplay: m.ammoDisplay || null,
     slideBaseZ: m.slide ? m.slide.position.z : 0,
     pumpBaseZ: m.pump ? m.pump.position.z : 0,
     boltBaseZ: m.bolt ? m.bolt.position.z : 0,
@@ -1258,6 +1294,7 @@ function disposeWeaponKeepNothing() {
     weaponRig.remove(weapon.group);
     fx.disposeMuzzleFlash(weapon.flash);
     if (weapon.flash2) fx.disposeMuzzleFlash(weapon.flash2);
+    weapon.ammoDisplay?.dispose();
   }
   return null;
 }
@@ -1824,7 +1861,7 @@ function throwGrenade(target = null) {
   cancelAimGrenade();
   state.gInv[type]--;
   const g = new Grenade(scene, params.start, params.vel, currentFloorY(), params.fuse,
-    (pos) => detonate(type, pos, true), GRENADES[type].led);
+    (pos) => detonate(type, pos, true), GRENADES[type].led, type);
   state.grenadesLive.push(g);
   sfx.throw();
   renderGrenadeHUD();
@@ -2062,6 +2099,11 @@ function tryFire() {
     w.pellets > 1 || w.scope ? 0.22 : weapon.id === 'subfusil' ? 0.09 : 0.14,
     weapon.id === 'subfusil' ? 0x99d8ff : 0xffffff
   );
+  // Iluminar el metal del arma y los guantes con el destello del disparo + acumular calor de cañón
+  weaponFlashT = 0.07;
+  weaponFlashLight.color.setHex(weapon.id === 'subfusil' ? 0x99d8ff : 0xffaa44);
+  weaponFlashLight.intensity = w.pellets > 1 ? 5.5 : 3.8;
+  weaponHeat = Math.min(1, weaponHeat + (w.auto ? 0.14 : 0.34));
   fx.shake = Math.max(fx.shake, w.pellets > 1 ? 0.25 : 0.08);
   recoil.kick = Math.min(recoil.kick + w.recoil, 0.25);
 
@@ -2472,6 +2514,7 @@ function updateHUD() {
   }
   ui.ammo.textContent = state.reloading > 0 ? '…' : state.ammo;
   ui.ammo.parentElement.parentElement.classList.toggle('empty', state.ammo === 0);
+  weapon?.ammoDisplay?.update(state.ammo, weapon.stats.mag, state.reloading > 0);
 
   const pips = ui.ammoPips.children;
   const perPip = weapon ? Math.max(1, weapon.stats.mag / pips.length) : 1;
@@ -3001,13 +3044,28 @@ function loop(time, frame) {
 
     fx.updateMuzzleFlash(weapon.flash, dt);
     if (weapon.flash2) fx.updateMuzzleFlash(weapon.flash2, dt);
+
+    // Enfriamiento del destello sobre el arma/guantes y humo caliente saliendo del cañón
+    if (weaponFlashT > 0) {
+      weaponFlashT = Math.max(0, weaponFlashT - dt);
+      const k = weaponFlashT / 0.07;
+      weaponFlashLight.intensity = 0.5 + 3.5 * k;
+      if (weaponFlashT === 0) weaponFlashLight.color.setHex(0xffffff);
+    }
+    if (weaponHeat > 0) {
+      weaponHeat = Math.max(0, weaponHeat - dt * 0.22);
+      if (weaponHeat > 0.35 && !state.scoped && Math.random() < dt * (4 + weaponHeat * 9)) {
+        weapon.muzzle.getWorldPosition(tmpV);
+        fx.barrelSmoke(tmpV);
+      }
+    }
   }
   prevCamPos.copy(camPos);
   fx.update(dt);
 
   updateLightEstimate(dt);
   updateAdaptiveResolution(dt);
-  renderer.render(scene, camera);
+  bloom.render(scene, camera);
 }
 
 // ---------------------------------------------------------------- Iluminación según la cámara real
@@ -3019,6 +3077,7 @@ const sunOffset = new THREE.Vector3(4, 10, 3);
 const sunTargetOffset = new THREE.Vector3(4, 10, 3);
 function updateLightEstimate(dt) {
   const videoOn = ui.video.classList.contains('on') && ui.video.readyState >= 2 && !renderer.xr.isPresenting;
+  envProbe.update(dt, ui.video, scene, videoOn);
   let tHemi = baseLights.hemi, tSun = baseLights.sun, tEnv = baseLights.env;
   let tColor = null;
   sunTargetOffset.set(4, 10, 3);
@@ -3141,6 +3200,6 @@ renderer.setAnimationLoop(loop);
 
 // Para pruebas automatizadas
 window.__game = {
-  state, camera, scene, tryFire, newGame, fx, renderer, career,
-  spawnPickup, throwGrenade, spawnEnemy, collectPickup, selectTheme, selectSkin, equipWeapon, recordCareerStat, online, netEnemies,
+  state, camera, scene, tryFire, newGame, fx, renderer, career, bloom,
+  spawnPickup, throwGrenade, spawnEnemy, collectPickup, selectTheme, selectSkin, selectQuality, equipWeapon, recordCareerStat, online, netEnemies,
 };

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'game-armas-v8';
+const CACHE_NAME = 'game-armas-v9';
 const ASSETS = [
   './',
   './index.html',
@@ -6,6 +6,7 @@ const ASSETS = [
   './css/style.css',
   './js/main.js',
   './js/gfx.js',
+  './js/bloom.js',
   './js/models.js',
   './js/particles.js',
   './js/fx.js',
@@ -34,6 +35,13 @@ const ASSETS = [
   './models/enemies/vampire.glb',
   './models/enemies/spider.glb',
   './models/enemies/bat.glb',
+  './models/props/hand_right.glb',
+  './models/props/hand_support.glb',
+  './models/props/grenade_frag.glb',
+  './models/props/grenade_flash.glb',
+  './models/props/grenade_ice.glb',
+  './models/props/grenade_fire.glb',
+  './models/props/medkit.glb',
   './icons/icon-192.png',
   './icons/icon-512.png',
 ];

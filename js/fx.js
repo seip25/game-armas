@@ -79,6 +79,57 @@ function scorchTexture() {
   return new THREE.CanvasTexture(c);
 }
 
+function splatterTexture(rgb, rays = 10) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const g = c.getContext('2d');
+  const grd = g.createRadialGradient(64, 64, 6, 64, 64, 52);
+  grd.addColorStop(0, `rgba(${rgb},0.88)`);
+  grd.addColorStop(0.55, `rgba(${rgb},0.55)`);
+  grd.addColorStop(1, `rgba(${rgb},0)`);
+  g.fillStyle = grd;
+  g.fillRect(0, 0, 128, 128);
+  g.translate(64, 64);
+  for (let i = 0; i < rays; i++) {
+    const a = (i / rays) * Math.PI * 2 + (i % 3) * 0.25;
+    const dist = 26 + (i % 4) * 9;
+    const r = 4 + (i % 3) * 3;
+    g.fillStyle = `rgba(${rgb},0.65)`;
+    g.beginPath();
+    g.arc(Math.cos(a) * dist, Math.sin(a) * dist, r, 0, Math.PI * 2);
+    g.fill();
+  }
+  return new THREE.CanvasTexture(c);
+}
+
+function frostDecalTexture() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const g = c.getContext('2d');
+  const grd = g.createRadialGradient(64, 64, 8, 64, 64, 60);
+  grd.addColorStop(0, 'rgba(210,245,255,0.75)');
+  grd.addColorStop(0.5, 'rgba(130,215,255,0.42)');
+  grd.addColorStop(1, 'rgba(120,210,255,0)');
+  g.fillStyle = grd;
+  g.fillRect(0, 0, 128, 128);
+  g.translate(64, 64);
+  g.strokeStyle = 'rgba(240,252,255,0.7)';
+  g.lineWidth = 2;
+  for (let i = 0; i < 8; i++) {
+    g.save();
+    g.rotate((i / 8) * Math.PI * 2);
+    g.beginPath();
+    g.moveTo(0, 0); g.lineTo(0, 52);
+    g.moveTo(0, 22); g.lineTo(10, 32);
+    g.moveTo(0, 22); g.lineTo(-10, 32);
+    g.moveTo(0, 38); g.lineTo(8, 46);
+    g.moveTo(0, 38); g.lineTo(-8, 46);
+    g.stroke();
+    g.restore();
+  }
+  return new THREE.CanvasTexture(c);
+}
+
 function axialFlashTexture() {
   const c = document.createElement('canvas');
   c.width = 128; c.height = 64;
@@ -180,6 +231,9 @@ export class FX {
     this.glowTex = glowTexture('255,255,255');
     this.smokeTex = smokeTexture();
     this.scorchTex = scorchTexture();
+    this.bloodDecalTex = splatterTexture('92,10,12', 12);
+    this.oilDecalTex = splatterTexture('16,18,22', 9);
+    this.frostDecalTex = frostDecalTexture();
     this.beamTex = beamTexture();
     this.axialTex = axialFlashTexture();
     this.tracerTex = tracerTexture();
@@ -223,7 +277,7 @@ export class FX {
       color: 0xffffff, transparent: true, opacity: 0.45, blending: THREE.AdditiveBlending, depthWrite: false,
       toneMapped: false,
     })));
-    this._makePool('scorch', 8, () => new THREE.Mesh(this.planeGeo, new THREE.MeshBasicMaterial({
+    this._makePool('scorch', 22, () => new THREE.Mesh(this.planeGeo, new THREE.MeshBasicMaterial({
       map: this.scorchTex, transparent: true, opacity: 0.6, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2,
     })));
     this._makePool('beam', 8, () => new THREE.Mesh(this.beamGeo, new THREE.MeshBasicMaterial({
@@ -552,12 +606,46 @@ export class FX {
     sh.scale.setScalar(0.1);
     this._track(sh, { life: 0.22, max: 0.22, kind: 'shockSphere', radius: radius * 1.15 });
 
-    if (!P.scorch) return;
-    const scorch = this._acquire('scorch');
-    scorch.material.opacity = 0.6;
-    scorch.position.set(pos.x, floorY + 0.012, pos.z);
-    scorch.scale.setScalar(radius * 1.15);
-    this._track(scorch, { life: 6.0, max: 6.0, kind: 'scorch' });
+    if (palette === 'ice') {
+      this.decal('frost', pos, radius * 1.1, floorY, 7.5);
+    } else if (P.scorch) {
+      this.decal('scorch', pos, radius * 1.15, floorY, 9.0);
+    }
+  }
+
+  /** Marca persistente en el piso (sangre, aceite, escarcha o quemadura) que se desvanece suavemente. */
+  decal(kind, pos, radius = 1.1, floorY = 0, life = 9.0) {
+    const tex = kind === 'blood' ? this.bloodDecalTex
+      : kind === 'oil' ? this.oilDecalTex
+        : kind === 'frost' ? this.frostDecalTex
+          : this.scorchTex;
+    const d = this._acquire('scorch');
+    if (d.material.map !== tex) {
+      d.material.map = tex;
+      d.material.needsUpdate = true;
+    }
+    d.material.opacity = kind === 'frost' ? 0.72 : kind === 'blood' ? 0.75 : 0.62;
+    d.position.set(pos.x, floorY + 0.012, pos.z);
+    d.rotation.y = Math.random() * Math.PI * 2;
+    d.scale.setScalar(radius);
+    this._track(d, { life, max: life, kind: 'scorch' });
+  }
+
+  /** Hilo de humo caliente saliendo del cañón tras ráfagas seguidas. */
+  barrelSmoke(worldPos) {
+    tmpVel.x = (Math.random() - 0.5) * 0.08;
+    tmpVel.y = 0.22 + Math.random() * 0.14;
+    tmpVel.z = (Math.random() - 0.5) * 0.08;
+    this.smoke.emit({
+      pos: worldPos,
+      vel: tmpVel,
+      color: 0xd8dfe8,
+      size: 0.028,
+      sizeEnd: 0.14,
+      life: 0.55 + Math.random() * 0.35,
+      drag: 1.4,
+      alphaStart: 0.24,
+    });
   }
 
   spawnBeam(pos, color = 0x00e5ff) {

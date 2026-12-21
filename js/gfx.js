@@ -57,6 +57,74 @@ export function createEnvTexture(renderer) {
   return rt.texture;
 }
 
+/**
+ * Mapa de reflejos (IBL) en vivo a partir del video de la cámara trasera.
+ * Cada ~1.4 s muestrea el entorno real en un canvas equirectangular chico (64x32)
+ * y genera un PMREM liviano para que cromo, oro y metales reflejen el lugar real.
+ */
+export class CameraEnvProbe {
+  constructor(renderer, fallbackEnv) {
+    this.renderer = renderer;
+    this.fallbackEnv = fallbackEnv;
+    this.pmrem = new THREE.PMREMGenerator(renderer);
+    this.pmrem.compileEquirectangularShader();
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = 64;
+    this.canvas.height = 32;
+    this.ctx = this.canvas.getContext('2d', { willReadFrequently: false });
+    this.tex = new THREE.CanvasTexture(this.canvas);
+    this.tex.mapping = THREE.EquirectangularReflectionMapping;
+    this.tex.colorSpace = THREE.SRGBColorSpace;
+    this.currentRT = null;
+    this.timer = 0.2;
+    this.active = false;
+  }
+
+  update(dt, videoEl, scene, enabled) {
+    if (!enabled || !videoEl || videoEl.readyState < 2) {
+      if (this.active) {
+        this.active = false;
+        scene.environment = this.fallbackEnv;
+      }
+      return;
+    }
+    this.timer -= dt;
+    if (this.timer > 0) return;
+    this.timer = 1.4;
+    try {
+      const ctx = this.ctx;
+      // Franja central: video reflejado en espejo para continuidad horizontal 360°
+      ctx.save();
+      ctx.filter = 'blur(1.5px) saturate(1.15) brightness(1.15)';
+      ctx.drawImage(videoEl, 0, 0, 32, 32);
+      ctx.translate(64, 0);
+      ctx.scale(-1, 1);
+      ctx.drawImage(videoEl, 0, 0, 32, 32);
+      ctx.restore();
+      // Suave refuerzo de luz superior y piso oscuro para reflejos metálicos nítidos
+      const topGrd = ctx.createLinearGradient(0, 0, 0, 12);
+      topGrd.addColorStop(0, 'rgba(255,255,255,0.45)');
+      topGrd.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = topGrd;
+      ctx.fillRect(0, 0, 64, 12);
+      const botGrd = ctx.createLinearGradient(0, 22, 0, 32);
+      botGrd.addColorStop(0, 'rgba(0,0,0,0)');
+      botGrd.addColorStop(1, 'rgba(10,12,18,0.45)');
+      ctx.fillStyle = botGrd;
+      ctx.fillRect(0, 22, 64, 10);
+
+      this.tex.needsUpdate = true;
+      const nextRT = this.pmrem.fromEquirectangular(this.tex);
+      scene.environment = nextRT.texture;
+      if (this.currentRT) this.currentRT.dispose();
+      this.currentRT = nextRT;
+      this.active = true;
+    } catch {
+      // ignorar si el frame de video no está listo
+    }
+  }
+}
+
 /** Plano transparente que solo recibe sombras sobre el video/AR. */
 export function createShadowCatcher() {
   const geo = new THREE.PlaneGeometry(60, 60);

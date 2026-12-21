@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { roundedBox, glowTexture, cachedGeo } from './gfx.js';
+import { clonePropGLB } from './models.js';
 
 let beamTex = null;
 function getBeamTexture() {
@@ -28,8 +29,14 @@ const redCrossMat = new THREE.MeshStandardMaterial({
   color: 0xff2d2d, emissive: 0xff1a1a, emissiveIntensity: 0.7, roughness: 0.4,
 });
 
-/** Construye el modelo 3D de una granada (reutilizado por pickups y granadas lanzadas). */
-export function buildGrenadeModel() {
+/** Construye el modelo 3D de una granada (usa GLB de Blender según tipo, o fallback procedural). */
+export function buildGrenadeModel(type = 'frag') {
+  const propKey = ['frag', 'flash', 'ice', 'fire'].includes(type) ? `grenade_${type}` : 'grenade_frag';
+  const glb = clonePropGLB(propKey);
+  if (glb) {
+    glb.traverse(o => { if (o.isMesh) o.castShadow = true; });
+    return glb;
+  }
   const g = new THREE.Group();
 
   const body = new THREE.Mesh(cachedGeo('gBody', () => new THREE.SphereGeometry(0.068, 16, 12)), oliveMat);
@@ -68,6 +75,11 @@ export function buildGrenadeModel() {
 }
 
 function buildMedkitModel() {
+  const glb = clonePropGLB('medkit');
+  if (glb) {
+    glb.traverse(o => { if (o.isMesh) o.castShadow = true; });
+    return glb;
+  }
   const g = new THREE.Group();
   const box = new THREE.Mesh(roundedBox(0.28, 0.18, 0.14, 0.02), whiteMat);
   box.castShadow = true;
@@ -181,6 +193,20 @@ export class Pickup {
     this.ringMat.color.setHex(c);
     this.halo.material.color.setHex(c);
     if (this.typeMat) this.typeMat.color.setHex(c);
+    if (this.kind === 'grenade') {
+      const next = clonePropGLB(`grenade_${type}`);
+      if (next) {
+        const y = this.model.position.y;
+        const ry = this.model.rotation.y;
+        this.root.remove(this.model);
+        next.position.y = y;
+        next.rotation.y = ry;
+        next.scale.setScalar(1.35);
+        next.traverse(o => { if (o.isMesh) o.castShadow = true; });
+        this.model = next;
+        this.root.add(next);
+      }
+    }
   }
 
   collect() {
