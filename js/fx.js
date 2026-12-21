@@ -353,6 +353,9 @@ export class FX {
     for (const o of shown) o.visible = false;
   }
 
+  /** 1 = todas las partículas; 0.5 = la mitad (calidad automática). */
+  setDensity(k) { this.sparks.density = this.smoke.density = k; }
+
   setScale(heightPx) {
     this.sparks.setScale(heightPx);
     this.smoke.setScale(heightPx);

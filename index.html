@@ -48,6 +48,8 @@
       <h2>Calidad gráfica</h2>
       <div id="quality-list" class="chip-list"></div>
       <p id="quality-desc" class="hint theme-desc"></p>
+      <div class="chip-list"><button id="fps-toggle" type="button" class="chip" aria-pressed="false">Mostrar FPS</button></div>
+      <p class="hint theme-desc">Si el celular no da, el juego baja solo la resolución, las sombras y las partículas</p>
 
       <div id="panel-offline">
         <h2>Modo de cámara</h2>
@@ -154,6 +156,8 @@
   </section>
 
   <!-- HUD: también es la raíz del DOM overlay en WebXR -->
+  <div id="fps-meter" aria-hidden="true" hidden></div>
+
   <div id="hud" hidden>
     <canvas id="pose-overlay"></canvas>
     <div class="top-bar">

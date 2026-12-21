@@ -59,6 +59,7 @@ js/enemies.js     Enemigos: temas, habilidades y animación
 js/enemyModels.js Modelos de enemigos: material único, colores y variantes por tipo
 js/models.js      Carga de modelos GLB y skins; une las piezas de armas e ítems
 js/bloom.js       Brillo de la calidad Ultra
+js/perf.js        Calidad automática por niveles e indicador de FPS
 models/           Modelos GLB (enemigos, armas, ítems)
 tools/blender/    Scripts que generan los enemigos en Blender (build_all.py exporta los cinco)
 js/online.js      Cliente WebSocket (salas, reconexión, modos contra bots)

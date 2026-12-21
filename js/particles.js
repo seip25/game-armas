@@ -10,6 +10,7 @@ const tmpColor = new THREE.Color();
 export class ParticleSystem {
   constructor(scene, { max = 800, blending = THREE.AdditiveBlending, texture, pixelRatio = 1 } = {}) {
     this.max = max;
+    this.density = 1;
     this.count = 0;
 
     // Estado de simulación (SoA)
@@ -81,6 +82,7 @@ export class ParticleSystem {
   }
 
   emit({ pos, vel, color = 0xffffff, size = 0.1, sizeEnd = 0, life = 0.4, gravity = 0, drag = 0, alphaStart = 1 }) {
+    if (this.density < 1 && Math.random() > this.density) return;
     let i;
     if (this.count < this.max) {
       i = this.count++;

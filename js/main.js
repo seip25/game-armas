@@ -6,6 +6,7 @@ import { LookController, requestOrientationPermission } from './look.js';
 import { initAudio, sfx, vibrate } from './audio.js';
 import { setupRenderer, createEnvTexture, CameraEnvProbe, createShadowCatcher, createArena, glowTexture } from './gfx.js';
 import { SelectiveBloom } from './bloom.js';
+import { AutoQuality, FpsMeter, qualityLevels } from './perf.js';
 import { Pickup, buildGrenadeModel } from './pickups.js';
 import { Grenade } from './grenades.js';
 import { PoseDetector } from './pose.js';
@@ -44,7 +45,7 @@ const ui = {
   lobbySettings: $('lobby-settings'), lobbyTheme: $('lobby-theme'), lobbyExtra: $('lobby-extra'),
   coopBoard: $('coop-board'), goRank: $('go-rank'),
   diffList: $('diff-list'), diffDesc: $('diff-desc'), lobbyDiff: $('lobby-diff'),
-  qualityList: $('quality-list'), qualityDesc: $('quality-desc'),
+  qualityList: $('quality-list'), qualityDesc: $('quality-desc'), fpsToggle: $('fps-toggle'), fpsMeter: $('fps-meter'),
   swap: $('swap-btn'), swapName: $('swap-name'), scopeBtn: $('scope-btn'), scopeOverlay: $('scope-overlay'),
   grenadeTypes: $('grenade-types'), grenadeGhost: $('grenade-ghost'), blind: $('blind'), frost: $('frost'),
   skinList: $('skin-list'), skinDesc: $('skin-desc'),
@@ -398,10 +399,12 @@ function recordCareerStat(killsD = 0, headsD = 0, winsD = 0) {
 renderSkinList();
 try { renderWeaponPreviews(previewCanvases, state.skin); } catch (e) { console.warn('Sin miniaturas', e); }
 
+let modelsReady = false;
 // Precargar modelos 3D reales exportados desde Blender (.glb) y refrescar menú/arma en cuanto estén listos
 preloadModels(() => {
   try { renderWeaponPreviews(previewCanvases, state.skin); } catch (e) { console.warn('Miniaturas GLB', e); }
   if (state.phase === 'idle') buildShowcase(state.theme);
+  modelsReady = true;
   try { prewarmShaders(); } catch (e) { console.warn('prewarm', e); }
   if (weapon && state.running) {
     const savedAmmo = state.ammo;
@@ -474,9 +477,13 @@ function selectQuality(key) {
   if (!QUALITIES[key]) return;
   state.quality = key;
   localStorage.setItem('ga_quality', key);
-  bloom.enabled = key === 'ultra';
   ui.qualityList.querySelectorAll('.chip').forEach(b => b.classList.toggle('selected', b.dataset.quality === key));
   ui.qualityDesc.textContent = QUALITIES[key].desc;
+}
+function chooseQuality(key) {
+  selectQuality(key);
+  resetAutoQuality();
+  if (modelsReady && state.phase === 'idle') prewarmShaders(); // Ultra usa otras versiones de los shaders
 }
 for (const [key, q] of Object.entries(QUALITIES)) {
   const b = document.createElement('button');
@@ -484,7 +491,7 @@ for (const [key, q] of Object.entries(QUALITIES)) {
   b.className = 'chip';
   b.dataset.quality = key;
   b.textContent = q.name;
-  b.addEventListener('click', () => selectQuality(key));
+  b.addEventListener('click', () => chooseQuality(key));
   ui.qualityList.append(b);
 }
 selectQuality(state.quality);
@@ -2802,6 +2809,7 @@ let gazeAccDt = 0;
 const prevCamPos = new THREE.Vector3();
 
 function loop(time, frame) {
+  const cpuStart = performance.now();
   const dt = Math.min(clock.getDelta(), 0.05);
   const tSec = time * 0.001;
 
@@ -3065,8 +3073,8 @@ function loop(time, frame) {
   fx.update(dt);
 
   updateLightEstimate(dt);
-  updateAdaptiveResolution(dt);
   bloom.render(scene, camera);
+  updatePerf(time, performance.now() - cpuStart);
 }
 
 // ---------------------------------------------------------------- Iluminación según la cámara real
@@ -3079,7 +3087,7 @@ const sunTargetOffset = new THREE.Vector3(4, 10, 3);
 function updateLightEstimate(dt) {
   const videoOn = ui.video.classList.contains('on') && ui.video.readyState >= 2 && !renderer.xr.isPresenting;
   // Reflejos del lugar real: recalcularlos frena la GPU, así que es solo de la calidad Ultra
-  envProbe.update(dt, ui.video, scene, videoOn && state.quality === 'ultra');
+  envProbe.update(dt, ui.video, scene, videoOn && bloom.enabled);
   let tHemi = baseLights.hemi, tSun = baseLights.sun, tEnv = baseLights.env;
   let tColor = null;
   sunTargetOffset.set(4, 10, 3);
@@ -3143,42 +3151,70 @@ function updateLightEstimate(dt) {
 }
 const WHITE = new THREE.Color(1, 1, 1);
 
-// ---------------------------------------------------------------- Resolución adaptativa
-// Si el celular no llega a ~45 fps baja la resolución interna; si sobra, la sube.
+// ---------------------------------------------------------------- Calidad automática e indicador de FPS
+// Si el celular no llega a ~45 fps se recorta de a un nivel (js/perf.js); si después sobra, vuelve a subir.
+// El nivel queda guardado para que la próxima partida ya arranque bien.
 const MAX_PR = Math.min(window.devicePixelRatio, 2);
-const perf = { acc: 0, frames: 0, cooldown: 3, pr: renderer.getPixelRatio(), top: MAX_PR };
-function updateAdaptiveResolution(dt) {
-  if (renderer.xr.isPresenting || state.phase !== 'play') return;
-  perf.acc += dt;
-  perf.frames++;
-  perf.cooldown -= dt;
-  if (perf.acc < 1.5) return;
-  const avg = perf.acc / perf.frames;
-  perf.acc = 0;
-  perf.frames = 0;
-  if (perf.cooldown > 0) return;
-  let pr = perf.pr;
-  if (avg > 1 / 42 && pr > 1) {
-    // Esta resolución no le da: queda como techo, así no sube y baja sin parar (cada cambio es un tirón)
-    pr = Math.max(1, pr - 0.25);
-    perf.top = pr;
-  } else if (avg < 1 / 57 && pr < perf.top) pr = Math.min(perf.top, pr + 0.25);
-  if (pr !== perf.pr) {
-    perf.pr = pr;
-    perf.cooldown = 4;
-    renderer.setPixelRatio(pr);
-    renderer.setSize(window.innerWidth, window.innerHeight);
-    fx.setScale(window.innerHeight * pr);
+let levels = qualityLevels(state.quality === 'ultra', MAX_PR);
+const autoQ = new AutoQuality(levels.length, +localStorage.getItem('ga_auto_level') || 0);
+const fpsMeter = new FpsMeter(ui.fpsMeter);
+let lastFrameT = 0;
+
+function applyQualityLevel() {
+  const L = levels[autoQ.level];
+  bloom.enabled = L.ultra;
+  // Apagar castShadow recompilaría todos los shaders en plena partida; así solo se deja de dibujar la sombra
+  sun.shadow.intensity = L.shadows ? 1 : 0;
+  sun.shadow.autoUpdate = L.shadows;
+  fx.setDensity(L.particles);
+  if (!renderer.xr.isPresenting && renderer.getPixelRatio() !== L.pr) {
+    renderer.setPixelRatio(L.pr);
+    fx.setScale(window.innerHeight * L.pr);
   }
 }
+
+/** Al elegir Normal o Ultra a mano se empieza otra vez desde la calidad completa. */
+function resetAutoQuality() {
+  levels = qualityLevels(state.quality === 'ultra', MAX_PR);
+  autoQ.reset(levels.length);
+  localStorage.removeItem('ga_auto_level');
+  applyQualityLevel();
+}
+
+function updatePerf(time, cpuMs) {
+  const sec = (time - lastFrameT) / 1000;
+  lastFrameT = time;
+  if (!(sec > 0)) return;
+  if (state.phase !== 'play') autoQ.pause();
+  else if (autoQ.frame(sec)) {
+    applyQualityLevel();
+    localStorage.setItem('ga_auto_level', autoQ.level);
+  }
+  fpsMeter.show(state.phase !== 'idle'); // en el menú taparía los botones
+  fpsMeter.frame(sec, cpuMs, () => `Calidad ${levels[autoQ.level].name} · ${renderer.domElement.width}×${renderer.domElement.height}`);
+}
+
+function setFpsMeter(on) {
+  localStorage.setItem('ga_fps', on ? '1' : '0');
+  fpsMeter.setEnabled(on);
+  ui.fpsToggle.classList.toggle('selected', on);
+  ui.fpsToggle.setAttribute('aria-pressed', on);
+}
+ui.fpsToggle.addEventListener('click', () => setFpsMeter(!fpsMeter.enabled));
+setFpsMeter(localStorage.getItem('ga_fps') === '1');
+applyQualityLevel();
 
 // ---------------------------------------------------------------- Precompilar shaders
 // Dibuja una vez, durante el menú, todo lo que puede aparecer en la partida (con y sin niebla) para que
 // la primera aparición no trabe el juego. Se llama cuando los modelos ya cargaron: si se hace antes,
 // se compilan los materiales equivocados y el tirón vuelve en plena partida.
 const keepWarm = []; // materiales que no se liberan nunca: three.js borra un shader cuando nadie lo usa
+const warmed = new Set();
 function prewarmShaders() {
-  if (renderer.xr.isPresenting) return;
+  // Si es Ultra se preparan las dos versiones: la calidad automática puede apagar el brillo en plena partida
+  const modes = (state.quality === 'ultra' ? [true, false] : [false]).filter((m) => !warmed.has(m));
+  if (renderer.xr.isPresenting || !modes.length) return;
+  for (const m of modes) warmed.add(m);
   const tmp = new THREE.Group();
   camera.getWorldPosition(tmpV);
   camera.getWorldDirection(tmpV2);
@@ -3203,21 +3239,22 @@ function prewarmShaders() {
   shadowCatcher.visible = true;
   arena.visible = true;
   fx.prewarm(() => {
-    bloom.render(scene, camera);
-    scene.fog = null;
-    bloom.render(scene, camera);
+    for (const mode of modes) {
+      bloom.enabled = mode;
+      scene.fog = prev.fog;
+      bloom.render(scene, camera);
+      scene.fog = null;
+      bloom.render(scene, camera);
+    }
   });
+  bloom.enabled = levels[autoQ.level].ultra;
   scene.fog = prev.fog;
   shadowCatcher.visible = prev.catcher;
   arena.visible = prev.arena;
 
   // El material de los enemigos es propio de cada uno: se guarda uno vivo para que el shader no se borre
-  if (!keepWarm.length) {
-    const e = list[0];
-    for (const m of [e.mainMat, e.laser?.material, e.hpFill.material]) if (m) { m.dispose = () => {}; keepWarm.push(m); }
-    const l = list[1];
-    for (const m of [l.laser.material, l.laserGlow.material]) { m.dispose = () => {}; keepWarm.push(m); }
-  }
+  const [e, l] = list;
+  for (const m of [e.mainMat, e.hpFill.material, l.laser.material, l.laserGlow.material]) { m.dispose = () => {}; keepWarm.push(m); }
   for (const e of list) e.dispose();
   pk.dispose();
   scene.remove(tmp);
@@ -3229,5 +3266,6 @@ renderer.setAnimationLoop(loop);
 // Para pruebas automatizadas
 window.__game = {
   state, camera, scene, tryFire, newGame, fx, renderer, career, bloom,
+  autoQ, applyQualityLevel, chooseQuality,
   spawnPickup, throwGrenade, spawnEnemy, collectPickup, selectTheme, selectSkin, selectQuality, equipWeapon, recordCareerStat, online, netEnemies,
 };

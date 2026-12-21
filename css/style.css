@@ -571,3 +571,17 @@ body.spectating #hud .top-bar { z-index: 7; }
   font: 900 13px/1 inherit; letter-spacing: 1.5px; cursor: pointer;
 }
 .duel-btn.ready { background: rgba(54, 210, 107, .25); border-color: var(--ok); color: var(--ok); }
+
+/* Indicador de FPS (opcional, se activa en el menú) */
+#fps-meter {
+  position: fixed; z-index: 60; pointer-events: none;
+  left: calc(12px + env(safe-area-inset-left)); top: calc(84px + env(safe-area-inset-top));
+  padding: 5px 9px; border-radius: 8px; background: rgba(10, 14, 20, .72); color: #d6dde6;
+  font: 600 11px/1.45 ui-monospace, Menlo, Consolas, monospace; white-space: pre;
+  border-left: 3px solid #8a94a0;
+}
+#fps-toggle { margin-top: 10px; }
+#fps-meter[hidden] { display: none; }
+#fps-meter[data-state="ok"] { border-color: #36d26b; }
+#fps-meter[data-state="mid"] { border-color: #ffc23a; }
+#fps-meter[data-state="bad"] { border-color: #ff4030; }
