@@ -924,6 +924,15 @@ function buildRig(e, cfg) {
 }
 
 // ======================================================================= Enemigo
+/** Mecánicas propias de los jefes (solo offline: online los maneja el servidor). */
+const BOSS_TIPS = {
+  jefe: 'El escudo solo cae si le das al núcleo del pecho',
+  conde: 'Se vuelve murciélagos: matalos a todos y queda aturdido',
+  reina: 'Pone huevos: rompelos antes de que nazcan',
+  abominacion: 'Cuando embiste, llenalo de tiros para que tropiece',
+};
+export const bossTip = (typeKey) => BOSS_TIPS[typeKey] || '';
+
 export class Enemy {
   constructor(scene, position, opts = {}) {
     let typeKey = opts.type || 'soldado';
@@ -935,6 +944,7 @@ export class Enemy {
     this.cfg = cfg;
     this.isBoss = !!cfg.boss;
     this.showcase = !!opts.showcase;
+    this.special = !!opts.special && this.isBoss;
     this.melee = cfg.attack === 'melee';
 
     this.maxHp = Math.round(cfg.hp * (opts.hpMult ?? 1));
@@ -976,6 +986,20 @@ export class Enemy {
     this.leapTo = new THREE.Vector3();
     this.dropVel = 0;
     this.attackAnim = 0; // 0..1 (carga), -1 (golpe)
+    // Reacción a los tiros
+    this.kick = { hx: 0, hz: 0, tx: 0, tz: 0, ax: [0, 0] };
+    this._applied = null;
+    this.armDmg = [0, 0];
+    this.armsLost = 0;
+    this.limpT = 0; this.limpSide = 0;
+    this.loose = [];      // brazos arrancados volando
+    // Jefes
+    this.hidden = false;  // el conde mientras es murciélagos: ni se ve ni recibe daño
+    this.phases = [0.66, 0.33];
+    this.shield = 0;
+    this.eggT = 3;
+    this.chargeT = 5;
+    this.chargeDmg = 0;
 
     this.emissiveColor = new THREE.Color(cfg.emissive);
     const useRig = !!enemySource(cfg.model);
@@ -1057,6 +1081,7 @@ export class Enemy {
       }
     }
     if (cfg.fly) this.flyBase = 1.15 + Math.random() * 0.3;
+    if (this.special && typeKey === 'jefe') this._makeShield();
     scene.add(root);
   }
 
@@ -1089,7 +1114,7 @@ export class Enemy {
 
   get headHeight() { return this.topY * this.scale; }
 
-  get telegraphing() { return this.state === 'aim' || this.state === 'windup'; }
+  get telegraphing() { return this.state === 'aim' || this.state === 'windup' || this.state === 'roar' || this.state === 'charge'; }
 
   hideTelegraph() {
     if (this.laser) { this.laser.visible = false; this.laserGlow.visible = false; }
@@ -1114,7 +1139,15 @@ export class Enemy {
    * Zombis: si el golpe letal no es a la cabeza, caen y se levantan (this.justDowned = true).
    */
   hit(amount, impulseDir = null, headshot = false) {
-    if (!this.alive) return false;
+    if (!this.alive || this.hidden) return false;
+    // El conde no baja de cada umbral de una: ahí se transforma en murciélagos
+    if (this.special && this.typeKey === 'conde' && this.phases.length && this.hp - amount <= this.maxHp * this.phases[0]) {
+      amount = this.hp - this.maxHp * this.phases.shift();
+      this._toBats = true;
+      this.frozenT = this.stunT = 0;
+      this.body.rotation.z = 0;
+    }
+    this.chargeDmg += amount;
     this.flash = 0.08;
     this.hpBarTimer = this.isBoss ? 9999 : 3.0;
 
@@ -1160,7 +1193,7 @@ export class Enemy {
 
   // ------------------------------------------------ Efectos de granadas
   _canBeAffected() {
-    return this.alive && !this.showcase && this.state !== 'downed' && this.state !== 'rising';
+    return this.alive && !this.hidden && !this.showcase && this.state !== 'downed' && this.state !== 'rising';
   }
 
   /** Granada cegadora. Los jefes se recuperan en la mitad del tiempo. */
@@ -1184,7 +1217,7 @@ export class Enemy {
   /** Devuelve true si el efecto lo tiene ocupado este cuadro (no se mueve ni ataca). */
   _updateStatus(dt, now, fx) {
     if (this.slowT > 0) this.slowT -= dt;
-    this.speed = this.baseSpeed * (this.slowT > 0 && this.frozenT <= 0 ? 0.45 : 1);
+    this.speed = this.baseSpeed * (this.slowT > 0 && this.frozenT <= 0 ? 0.45 : 1) * (this.limpT > 0 ? 0.55 : 1);
     if (this.frozenT <= 0 && this.stunT <= 0) return false;
     const st = this.state;
     if (st === 'spawn' || st === 'downed' || st === 'rising' || st === 'blinkOut' || st === 'blinkIn' || st === 'leap') return false;
@@ -1256,7 +1289,209 @@ export class Enemy {
     else this.hpFill.material.color.setHex(0xff2d2d);
   }
 
+  // ------------------------------------------------ Reacción a los tiros
+  /**
+   * El cuerpo acusa el golpe según dónde pega: la cabeza va hacia atrás, el brazo se sacude, la pierna renguea.
+   * parts: Map nombre de pieza → daño. Devuelve 'arm' si le arrancó un brazo (zombis).
+   */
+  react(parts, dir) {
+    if (!this.alive || this.downed || this.hidden || this.state === 'spawn') return null;
+    const K = this.kick, k = this.isBoss ? 0.3 : this.cfg.heavy ? 0.55 : 1;
+    let result = null;
+    for (const [name, dmg] of parts) {
+      const arm = /^(Arm|Fore)[LR]$/.test(name) ? (name.endsWith('R') ? 1 : 0) : -1;
+      if (name === 'Head' || name === 'Jaw' || name.startsWith('Mandible')) {
+        K.hx = Math.min(0.75, K.hx + 0.6 * k);
+        K.hz = (Math.random() - 0.5) * 0.6 * k;
+        K.tx = Math.min(0.3, K.tx + 0.1 * k);
+      } else if (arm >= 0) {
+        K.ax[arm] = Math.max(-1.1, K.ax[arm] - 0.8 * k);
+        K.tz = (arm ? -1 : 1) * 0.1 * k;
+        this.armDmg[arm] += dmg;
+        if (this.rigged && this.cfg.model === 'zombie' && !this.isBoss && this.arms[arm].isMesh && this.armDmg[arm] >= this.maxHp * 0.3) {
+          this._sever(arm, dir);
+          result = 'arm';
+        }
+      } else if (/^(Leg|Shin)[LR]$|^SpiderLeg/.test(name)) {
+        if (this.isBoss) continue;
+        if (this.limpT <= 0) K.tx = -0.28 * k; // tropieza hacia adelante
+        this.limpT = this.cfg.model === 'spider' ? 1.6 : 3.5;
+        this.limpSide = name.endsWith('R') ? 1 : 0;
+      } else {
+        K.tx = Math.min(0.3, K.tx + 0.13 * k);
+        K.tz = (Math.random() - 0.5) * 0.16 * k;
+      }
+    }
+    return result;
+  }
+
+  /** Arranca un brazo: sale volando y el zombi sigue, pero pega menos. */
+  _sever(i, dir) {
+    const arm = this.arms[i];
+    this._unreact();
+    this.scene.attach(arm);
+    arm.traverse(o => { if (o.isMesh) o.castShadow = false; });
+    const gone = new Set();
+    arm.traverse(o => gone.add(o));
+    this.hitMeshes = this.hitMeshes.filter(m => !gone.has(m));
+    this.halos = this.halos.filter(h => !gone.has(h));
+    // Piezas vacías en su lugar: la animación sigue funcionando sin preguntar por el brazo
+    this.arms[i] = new THREE.Object3D();
+    this.fores[i] = new THREE.Object3D();
+    if (this.attackHalos) {
+      this.attackHalos[i].visible = false;
+      this.attackHalos[i] = new THREE.Object3D();
+      this.attackHalos[i].userData.baseSize = 1;
+    }
+    const vel = new THREE.Vector3((Math.random() - 0.5) * 1.5, 2.4 + Math.random(), (Math.random() - 0.5) * 1.5);
+    if (dir) vel.addScaledVector(dir, 1.6);
+    this.loose.push({ mesh: arm, vel, ang: new THREE.Vector3(Math.random() * 10 - 5, Math.random() * 10 - 5, Math.random() * 10 - 5), t: 0, scale: arm.scale.clone() });
+    this.armsLost++;
+    this.damage = Math.round(this.damage * 0.65);
+  }
+
+  _updateLoose(dt, floorY) {
+    for (const d of this.loose) {
+      d.t += dt;
+      d.vel.y -= 9.8 * dt;
+      d.mesh.position.addScaledVector(d.vel, dt);
+      d.mesh.rotation.x += d.ang.x * dt; d.mesh.rotation.y += d.ang.y * dt; d.mesh.rotation.z += d.ang.z * dt;
+      if (d.mesh.position.y < floorY + 0.05) {
+        d.mesh.position.y = floorY + 0.05;
+        d.vel.y = Math.abs(d.vel.y) * 0.25; d.vel.x *= 0.6; d.vel.z *= 0.6;
+        d.ang.multiplyScalar(0.4);
+      }
+      if (d.t > 3) d.mesh.scale.copy(d.scale).multiplyScalar(Math.max(0.001, 1 - (d.t - 3) / 0.6));
+      if (d.t > 3.6) { this.scene.remove(d.mesh); d.done = true; }
+    }
+    if (this.loose[0].done) this.loose = this.loose.filter(d => !d.done);
+  }
+
+  /** La reacción se suma a la animación al final del cuadro y se quita al empezar el siguiente. */
+  _unreact() {
+    if (!this._applied) return;
+    for (const [o, x, z] of this._applied) { o.rotation.x -= x; o.rotation.z -= z; }
+    this._applied = null;
+  }
+
+  _applyReact(dt) {
+    const K = this.kick, f = Math.pow(0.004, dt);
+    const limp = this.limpT > 0 && this.legs?.length;
+    if (!limp && Math.abs(K.hx) + Math.abs(K.tx) + Math.abs(K.tz) + Math.abs(K.ax[0]) + Math.abs(K.ax[1]) < 0.004) return;
+    const list = [], add = (o, x, z) => { if (o) { o.rotation.x += x; o.rotation.z += z; list.push([o, x, z]); } };
+    add(this.head, K.hx, K.hz);
+    add(this.torso || this.body, K.tx, K.tz + (limp ? Math.sin(this.walkPhase) * 0.13 : 0));
+    if (this.arms?.length) { add(this.arms[0], K.ax[0], 0); add(this.arms[1], K.ax[1], 0); }
+    if (limp && this.shins?.length) add(this.shins[this.limpSide], -0.45, 0);
+    this._applied = list;
+    K.hx *= f; K.hz *= f; K.tx *= f; K.tz *= f; K.ax[0] *= f; K.ax[1] *= f;
+  }
+
+  // ------------------------------------------------ Mecánicas de los jefes
+  _makeShield() {
+    this.shieldMax = this.shield = Math.round(this.maxHp * 0.3);
+    this.shieldT = 0;
+    this.shieldFlash = 0;
+    const m = new THREE.Mesh(cachedGeo('bossShield', () => new THREE.SphereGeometry(1, 24, 16)), new THREE.MeshBasicMaterial({
+      color: 0x38c8ff, transparent: true, opacity: 0.12, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false,
+    }));
+    m.scale.set(0.66, 1.08, 0.56);
+    m.position.y = 1.0;
+    m.renderOrder = 5;
+    this.body.add(m);
+    this.bubble = m;
+    // Núcleo: blanco invisible delante del pecho
+    const core = new THREE.Mesh(cachedGeo('bossCore', () => new THREE.SphereGeometry(0.13, 10, 8)), m.material);
+    core.position.set(0, 1.292, -0.2);
+    core.visible = false;
+    core.userData = { enemy: this, part: 'core' };
+    this.body.add(core);
+    this.core = core;
+    this.hitMeshes.push(core);
+    this.coreHalo = this._halo(this.body, 0x60f0ff, 0.42, 0, 1.292, -0.26, true, 0.9);
+  }
+
+  /** Daño contra el escudo. Devuelve 'core' (le diste al núcleo), 'broken' (cayó) o 'blocked'. */
+  absorb(dmg, core, boom) {
+    this.shieldFlash = 1;
+    if (!core && !boom) return 'blocked';
+    this.shield -= core ? dmg : dmg * 0.4;
+    if (this.shield > 0) return core ? 'core' : 'blocked';
+    this.shield = 0;
+    this.shieldT = 11;
+    this.hideTelegraph();
+    this.stunT = 2.5;
+    return 'broken';
+  }
+
+  _bossUpdate(dt, ctx, dist, active) {
+    if (this.bubble) {
+      this.shieldFlash = Math.max(0, this.shieldFlash - dt * 4);
+      if (this.shield <= 0 && this.hp > this.maxHp * 0.2) {
+        this.shieldT -= dt;
+        if (this.shieldT <= 0) { this.shield = this.shieldMax; this.shieldFlash = 1; ctx.onShieldUp?.(this); }
+      }
+      this.bubble.visible = this.shield > 0;
+      this.coreHalo.visible = this.shield > 0;
+      this.bubble.material.opacity = 0.07 + 0.09 * (this.shield / this.shieldMax) + this.shieldFlash * 0.25;
+    }
+    if (this._toBats && this.state !== 'spawn' && this.state !== 'blinkOut' && this.state !== 'blinkIn') {
+      this._toBats = false;
+      this.hideTelegraph();
+      this.attackAnim = 0;
+      this.hidden = true;
+      this.body.visible = this.shadow.visible = false;
+      ctx.onTeleport?.(this, this.root.position);
+      this.bats = ctx.spawnBats?.(this.root.position, 4) || [];
+      this.batPos = this.root.position.clone();
+      this.setState('bats', 10);
+      return;
+    }
+    if (!active) return;
+    if (this.typeKey === 'reina') {
+      this.eggT -= dt;
+      if (this.eggT <= 0) { this.eggT = 10; ctx.layEggs?.(this, 3); }
+    } else if (this.typeKey === 'abominacion') {
+      this.chargeT -= dt;
+      if (this.chargeT <= 0 && dist > this.stopDist + 1.2) {
+        this.chargeT = 9 + Math.random() * 3;
+        this.chargeDmg = 0;
+        this.attackAnim = 0;
+        this.eyeMat.emissive.setHex(0xff2020);
+        this.setState('roar', 1.2);
+        ctx.onRoar?.(this);
+      }
+    }
+  }
+
+  /** Vuelve de ser murciélagos; si el jugador los mató a todos, aparece aturdido. */
+  _fromBats(ctx, floorY, beaten) {
+    this.root.position.set(this.batPos.x, floorY, this.batPos.z);
+    this.hidden = false;
+    this.body.visible = this.shadow.visible = true;
+    this.bats = null;
+    this.teleT = 4;
+    if (beaten) { this.stunT = 3; ctx.onBossBroken?.(this, '¡ATURDIDO!'); }
+    ctx.onTeleportIn?.(this, this.root.position);
+    this.setState('blinkIn', 0.22);
+  }
+
+  /** Desaparece sin contar como baja. */
+  vanish(ctx) {
+    ctx.onTeleportIn?.(this, this.root.position);
+    this.alive = false;
+    this.dispose();
+  }
+
+  _dropBossParts() {
+    if (!this.bubble) return;
+    this.body.remove(this.bubble, this.core, this.coreHalo);
+    this.bubble.material.dispose();
+    this.bubble = null;
+  }
+
   breakApart(impulseDir, headshot, floorY = 0, fx = null) {
+    this._dropBossParts();
     this.shadow.visible = false;
     this.mainMat.emissiveIntensity = 0; // sin el destello del impacto o de la aparición en los pedazos
     const style = this.cfg.death;
@@ -1329,6 +1564,9 @@ export class Enemy {
     this.timer -= dt;
     const floorY = ctx.floorY ?? 0;
     const now = performance.now() * 0.001;
+    this._unreact();
+    if (this.limpT > 0) this.limpT -= dt;
+    if (this.loose.length) this._updateLoose(dt, floorY);
 
     if (this._pendingBreak) {
       const b = this._pendingBreak;
@@ -1386,7 +1624,7 @@ export class Enemy {
     this._pulseHalos(now);
 
     // Daño visual progresivo cuando el enemigo baja del 50 % de vida
-    if (this.alive && !this.showcase && this.state !== 'spawn' && this.hp < this.maxHp * 0.5 && ctx.fx) {
+    if (this.alive && !this.hidden && !this.showcase && this.state !== 'spawn' && this.hp < this.maxHp * 0.5 && ctx.fx) {
       const dmgRatio = 1 - this.hp / (this.maxHp * 0.5);
       const isMech = cfg.model === 'robot' || cfg.model === 'spider';
       if (isMech) {
@@ -1434,7 +1672,7 @@ export class Enemy {
 
     if (this.hpGroup) {
       if (!this.isBoss && this.hpBarTimer > 0) this.hpBarTimer -= dt;
-      this.hpGroup.visible = this.isBoss || this.hpBarTimer > 0;
+      this.hpGroup.visible = !this.hidden && (this.isBoss || this.hpBarTimer > 0);
       if (this.hpGroup.visible && ctx.camera) {
         this.hpGroup.position.set(root.position.x, root.position.y + (this.topY + 0.15) * this.scale, root.position.z);
         this.hpGroup.quaternion.copy(ctx.camera.quaternion);
@@ -1482,7 +1720,7 @@ export class Enemy {
 
     // Habilidades: invocar y teletransporte
     const active = this.state === 'approach' || this.state === 'cooldown';
-    if (cfg.summon && active) {
+    if (cfg.summon && active && !(this.special && this.typeKey !== 'abominacion')) {
       this.summonT -= dt;
       if (this.summonT <= 0) {
         this.summonT = 6.5 + Math.random() * 2;
@@ -1498,9 +1736,51 @@ export class Enemy {
       }
     }
 
+    if (this.special) this._bossUpdate(dt, ctx, dist, active);
+
     let walking = false;
 
     switch (this.state) {
+      case 'bats': {
+        let left = 0;
+        for (const b of this.bats) if (b.alive) { left++; this.batPos.copy(b.root.position); }
+        if (left === 0) this._fromBats(ctx, floorY, this.bats.length > 0);
+        else if (this.timer <= 0) {
+          this.hp = Math.min(this.maxHp, this.hp + Math.round(this.maxHp * 0.05 * left));
+          this._updateHpBar();
+          for (const b of this.bats) if (b.alive) b.vanish(ctx);
+          this._fromBats(ctx, floorY, false);
+        }
+        break;
+      }
+      case 'roar':
+      case 'charge': {
+        // Embestida: si le entra suficiente daño, tropieza y queda aturdido
+        if (this.chargeDmg >= this.maxHp * 0.12) {
+          this.attackAnim = 0;
+          this.kick.tx = -0.5;
+          this.hideTelegraph();
+          this.eyeMat.emissiveIntensity = 2.4;
+          this.stunT = 3;
+          this.setState('cooldown', 0.4);
+          ctx.onBossBroken?.(this, '¡TROPEZÓ!');
+          break;
+        }
+        if (this.state === 'roar') {
+          this.attackAnim = 1 - Math.max(0, this.timer) / 1.2;
+          this.eyeMat.emissiveIntensity = 2.4 + 3 * this.attackAnim;
+          if (this.timer <= 0) this.setState('charge', 4);
+          break;
+        }
+        if (dist > this.stopDist) {
+          tmpV.normalize();
+          root.position.addScaledVector(tmpV, this.speed * (ctx.dodgeable ? 5 : 7) * dt);
+          this.walkPhase += dt * 9;
+          walking = true;
+        }
+        if (dist <= this.stopDist + 0.2 || this.timer <= 0) this.startWindup(ctx, 0.2);
+        break;
+      }
       case 'spawn': {
         if (cfg.spawn === 'drop') {
           this.dropVel -= 9.8 * dt;
@@ -1714,7 +1994,8 @@ export class Enemy {
       let armX = 1.3 + Math.sin(now * 2 + this.walkPhase) * 0.1;
       let lean = -0.28;
       let jaw = 0.25 + Math.max(0, Math.sin(now * 5 + this.walkPhase)) * 0.15;
-      if (this.state === 'windup') { armX = 1.3 + this.attackAnim * 1.3; lean = -0.1; jaw = 0.6; }
+      if (this.state === 'windup' || this.state === 'roar') { armX = 1.3 + this.attackAnim * 1.3; lean = this.state === 'roar' ? 0.2 : -0.1; jaw = 0.7; }
+      else if (this.state === 'charge') { armX = 1.7; lean = -0.55; jaw = 0.7; }
       else if (this.state === 'strike') { armX = 0.5; lean = -0.55; jaw = 0.5; }
       else if (this.state === 'aim') { lean = 0.05; jaw = 0.3 + (1 - Math.max(0, this.timer) / this.aimTime) * 0.5; }
       for (let i = 0; i < 2; i++) {
@@ -1787,6 +2068,7 @@ export class Enemy {
         if (show) ah.scale.setScalar(ah.userData.baseSize * (0.7 + Math.max(0, this.attackAnim) * 0.6));
       }
     }
+    if (!this.showcase && this.alive && !this.downed && this.state !== 'rising') this._applyReact(dt);
   }
 
   startAim(ctx) {
@@ -1867,6 +2149,8 @@ export class Enemy {
       this.hpFill.material.dispose();
     }
     for (const d of this.debris) this.scene.remove(d.mesh);
+    for (const d of this.loose) this.scene.remove(d.mesh);
+    this._dropBossParts();
     // Geometrías compartidas en caché: no se liberan. Solo los materiales propios.
     this.mainMat.dispose();
     this.eyeMat.dispose();

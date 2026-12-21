@@ -37,6 +37,10 @@
       <div id="skin-list" class="chip-list"></div>
       <p id="skin-desc" class="hint theme-desc"></p>
 
+      <h2>Misiones de hoy</h2>
+      <ul id="mission-list" class="mission-list"></ul>
+      <p id="mission-hint" class="hint theme-desc"></p>
+
       <h2>Enemigos</h2>
       <div id="theme-list" class="chip-list"></div>
       <p id="theme-desc" class="hint theme-desc"></p>
@@ -235,6 +239,14 @@
       <button id="fire-btn" class="round-btn fire">FUEGO</button>
     </div>
 
+    <div id="cards" class="overlay" role="dialog" aria-labelledby="cards-title" hidden>
+      <div class="cards-box">
+        <p class="cards-kicker" id="cards-title">Oleada superada</p>
+        <h1>ELEGÍ UNA <span>MEJORA</span></h1>
+        <div id="cards-list"></div>
+      </div>
+    </div>
+
     <div id="gameover" class="overlay" hidden>
       <div class="menu-card">
         <h1 id="go-title">GAME <span>OVER</span></h1>
@@ -243,6 +255,7 @@
         <p class="sub" id="go-detail"></p>
         <ol id="go-rank" class="rank-list" hidden></ol>
         <p class="sub" id="go-streak"></p>
+        <ul id="go-missions" class="mission-list" hidden></ul>
         <button id="retry-btn" class="big-btn">JUGAR DE NUEVO</button>
         <button id="back-lobby-btn" class="big-btn" hidden>VOLVER AL LOBBY</button>
         <button id="menu-btn" class="link-btn">Volver al menú</button>

@@ -585,3 +585,45 @@ body.spectating #hud .top-bar { z-index: 7; }
 #fps-meter[data-state="ok"] { border-color: #36d26b; }
 #fps-meter[data-state="mid"] { border-color: #ffc23a; }
 #fps-meter[data-state="bad"] { border-color: #ff4030; }
+
+/* ---------- Cartas entre oleadas */
+#cards { background: rgba(5, 8, 12, .82); overflow-y: auto; }
+#hud:has(.overlay:not([hidden])) .bottom-bar { visibility: hidden; }
+.cards-box { width: min(440px, 100%); text-align: center; }
+.cards-box h1 { font-size: clamp(22px, 7vw, 30px); margin: 2px 0 16px; }
+.cards-kicker { margin: 0; color: var(--muted); font-size: 13px; }
+#cards-list { display: grid; gap: 10px; }
+.card {
+  --c: #7f8ea0;
+  display: grid; grid-template-columns: 48px 1fr auto; gap: 12px; align-items: center;
+  width: 100%; min-height: 78px; padding: 12px 14px; text-align: left; cursor: pointer;
+  color: var(--text); font: inherit; border-radius: 14px; border: 2px solid var(--c);
+  background: linear-gradient(100deg, color-mix(in srgb, var(--c) 26%, #10161e), #10161e 60%);
+  animation: card-in .32s ease-out backwards;
+}
+.card:nth-child(2) { animation-delay: .07s; }
+.card:nth-child(3) { animation-delay: .14s; }
+.card.r1 { --c: #35a8ff; }
+.card.r2 { --c: #ffb02e; }
+.card:active { transform: scale(.98); }
+.card:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+.card-ico { font-size: 32px; line-height: 1; text-align: center; }
+.card-txt b { display: block; font-size: 16px; }
+.card-txt small { display: block; color: #c3ccd8; font-size: 13px; line-height: 1.35; margin-top: 2px; }
+.card-lv { font-size: 11px; line-height: 1.5; color: var(--c); font-weight: 700; text-align: right; white-space: nowrap; }
+@keyframes card-in { from { opacity: 0; transform: translateY(18px); } }
+@media (prefers-reduced-motion: reduce) { .card { animation: none; } }
+
+/* ---------- Misiones diarias */
+.mission-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.mission-list li {
+  position: relative; overflow: hidden; display: flex; justify-content: space-between; gap: 10px;
+  padding: 9px 12px; border-radius: 10px; background: rgba(18, 26, 36, .8); font-size: 13px; text-align: left;
+}
+.mission-list b { font-variant-numeric: tabular-nums; color: var(--accent-2); white-space: nowrap; }
+.mission-list i { position: absolute; left: 0; bottom: 0; height: 3px; background: var(--accent); }
+.mission-list li.done { color: #9fe8b8; }
+.mission-list li.done i { background: var(--ok); }
+.mission-list li.done b { color: var(--ok); }
+#go-missions { margin-top: 12px; }
+#go-missions[hidden] { display: none; }

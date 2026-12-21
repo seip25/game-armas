@@ -209,6 +209,22 @@ function variant(typeKey, cfg) {
   return v;
 }
 
+let eggGeo = null;
+/** Huevo de la reina araña: usa el mismo material que los enemigos (sin shader nuevo). */
+export function eggGeometry() {
+  if (eggGeo) return eggGeo;
+  const parts = [shape(new THREE.SphereGeometry(0.2, 18, 14), MAIN, [0, 0.26, 0], [0, 0, 0], [1, 1.35, 1])];
+  for (let i = 0; i < 9; i++) {
+    const a = i * 2.4, y = 0.1 + (i / 9) * 0.34, r = 0.2 * Math.sqrt(Math.max(0, 1 - ((y - 0.26) / 0.27) ** 2));
+    parts.push(sph(0.03 + (i % 3) * 0.008, GLOW, [Math.cos(a) * r, y, Math.sin(a) * r], [1, 1.2, 1]));
+  }
+  for (let i = 0; i < 6; i++) { const a = i / 6 * Math.PI * 2; parts.push(cone(0.035, 0.2, HAIR, [Math.cos(a) * 0.19, 0, Math.sin(a) * 0.19], [Math.sin(a) * -0.6, 0, Math.cos(a) * 0.6], 5)); }
+  eggGeo = mergeGeometries(parts);
+  eggGeo.computeBoundingSphere();
+  eggGeo.userData.shared = true;
+  return eggGeo;
+}
+
 const TEMPLATES = {};
 /** Plantilla por tipo: [{name, parent, pos, geo}] con las variantes ya fusionadas. Se arma una vez y se comparte. */
 function template(typeKey, cfg) {

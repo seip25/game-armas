@@ -12,6 +12,9 @@ export const SKINS = {
   cromo:   { name: 'Cromo',   desc: '15 bajas',         req: { stat: 'kills', count: 15 }, swatch: '#d6e4f2' },
   neon:    { name: 'Neón',    desc: '10 cabezas',       req: { stat: 'headshots', count: 10 }, swatch: '#00f0ff' },
   oro:     { name: 'Oro',     desc: '30 cabezas',       req: { stat: 'headshots', count: 30 }, swatch: '#f5c242' },
+  hielo:   { name: 'Hielo',   desc: '3 misiones diarias',  req: { stat: 'missions', count: 3 }, swatch: '#a8e4ff' },
+  lava:    { name: 'Lava',    desc: '8 misiones diarias',  req: { stat: 'missions', count: 8 }, swatch: '#ff4a14' },
+  esmeralda: { name: 'Esmeralda', desc: '15 misiones diarias', req: { stat: 'missions', count: 15 }, swatch: '#18c06a' },
 };
 
 export function isSkinUnlocked(skinKey, stats) {
@@ -173,6 +176,31 @@ export function getWeaponSkinMats(skinKey = 'tactico') {
     accentHex = 0xffd54a; accentEmit = 0x442a00; accentEmitInt = 1.0;
     glowHex = 0xffdf60;
     woodTint = 0xf0e7d4; woodUseMap = false; woodR = 0.30; woodM = 0.08;
+  } else if (skinKey === 'hielo') {
+    metalHex = 0x9fd4ee; metalR = 0.14; metalM = 0.82; rimHex = 0xd8f6ff; rimStr = 0.55;
+    darkHex = 0x2a4a60; darkR = 0.22; darkM = 0.85;
+    silvHex = 0xe8f8ff; silvR = 0.08; silvM = 0.95;
+    polyHex = 0x36586c; polyR = 0.42; polyM = 0.2;
+    accentHex = 0x7fe4ff; accentEmit = 0x2aa8e0; accentEmitInt = 1.2;
+    glowHex = 0x9ff0ff;
+    woodTint = 0x86b4c8; woodUseMap = false; woodR = 0.25; woodM = 0.3;
+  } else if (skinKey === 'lava') {
+    metalHex = 0x241a18; metalR = 0.36; metalM = 0.85; rimHex = 0xff5a1a; rimStr = 0.7;
+    darkHex = 0x120c0b; darkR = 0.45; darkM = 0.8;
+    silvHex = 0x6a2a18; silvR = 0.3; silvM = 0.9;
+    polyHex = 0x1c1210; polyR = 0.7; polyM = 0.15;
+    accentHex = 0xff4a10; accentEmit = 0xff3a00; accentEmitInt = 1.8;
+    cyanHex = 0xffa020; cyanEmit = 0xff7000; cyanEmitInt = 1.6;
+    glowHex = 0xff7a20;
+    woodTint = 0x4a1c12; woodUseMap = false; woodR = 0.4; woodM = 0.3;
+  } else if (skinKey === 'esmeralda') {
+    metalHex = 0x0f8a50; metalR = 0.15; metalM = 0.92; rimHex = 0x9fffc8; rimStr = 0.45;
+    darkHex = 0x0c2018; darkR = 0.28; darkM = 0.88;
+    silvHex = 0xe8c860; silvR = 0.14; silvM = 0.98;
+    polyHex = 0x12241c; polyR = 0.5; polyM = 0.22;
+    accentHex = 0x40ffa0; accentEmit = 0x0a6a3a; accentEmitInt = 1.1;
+    glowHex = 0x70ffb0;
+    woodTint = 0x1c4a34; woodUseMap = false; woodR = 0.3; woodM = 0.3;
   }
 
   const M = {

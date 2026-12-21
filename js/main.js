@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { WEAPONS, PRIMARY_IDS, SECONDARY_IDS, buildWeaponModel, renderWeaponPreviews } from './weapons.js';
-import { Enemy, ENEMY_TYPES, THEMES, pickEnemyType, pickBossType } from './enemies.js';
+import { Enemy, ENEMY_TYPES, THEMES, pickEnemyType, pickBossType, bossTip } from './enemies.js';
 import { FX } from './fx.js';
 import { LookController, requestOrientationPermission } from './look.js';
 import { initAudio, sfx, vibrate } from './audio.js';
@@ -8,6 +8,9 @@ import { setupRenderer, createEnvTexture, CameraEnvProbe, createShadowCatcher, c
 import { SelectiveBloom } from './bloom.js';
 import { AutoQuality, FpsMeter, qualityLevels } from './perf.js';
 import { Pickup, buildGrenadeModel } from './pickups.js';
+import { Egg } from './egg.js';
+import { CARDS, RARITY, drawCards, boostWeapon } from './perks.js';
+import { DailyMissions } from './missions.js';
 import { Grenade } from './grenades.js';
 import { PoseDetector } from './pose.js';
 import { OnlineClient } from './online.js';
@@ -36,6 +39,8 @@ const ui = {
   banner: $('banner'), streak: $('streak'), killfeed: $('killfeed'),
   vignette: $('damage-vignette'), dmgDir: $('dmg-dir'), healFlash: $('heal-flash'),
   indicators: $('indicators'), floaters: $('floaters'),
+  cards: $('cards'), cardsList: $('cards-list'), cardsTitle: $('cards-title'), missionList: $('mission-list'), missionHint: $('mission-hint'),
+  goMissions: $('go-missions'),
   gameover: $('gameover'), goTitle: $('go-title'), goSub: $('go-sub'),
   goWave: $('go-wave'), goScore: $('go-score'),
   goDetail: $('go-detail'), goStreak: $('go-streak'),
@@ -172,7 +177,8 @@ const state = {
   holsterAt: 0,           // cuándo se guardó la otra arma (se recarga sola a los 3 s)
   scoped: false,
   running: false,
-  phase: 'idle',          // idle | scan | play | over
+  phase: 'idle',          // idle | scan | play | cards | over
+  maxHp: 100, perks: {}, regenT: 0, // mejoras de la partida (offline)
   hp: 100, score: 0, wave: 0, kills: 0, headshots: 0, shots: 0, hits: 0,
   ammo: 0, cooldown: 0, reloading: 0, triggerHeld: false,
   enemies: [],
@@ -207,8 +213,8 @@ const state = {
 const career = (() => {
   try {
     const d = JSON.parse(localStorage.getItem('ga_stats') || '{}');
-    return { kills: d.kills || 0, headshots: d.headshots || 0, wins: d.wins || 0 };
-  } catch { return { kills: 0, headshots: 0, wins: 0 }; }
+    return { kills: d.kills || 0, headshots: d.headshots || 0, wins: d.wins || 0, missions: d.missions || 0 };
+  } catch { return { kills: 0, headshots: 0, wins: 0, missions: 0 }; }
 })();
 if (!isSkinUnlocked(state.skin, career)) state.skin = 'tactico';
 /** Enemigos compartidos de los modos contra bots: id del servidor → Enemy local. */
@@ -378,12 +384,13 @@ function selectSkin(key) {
   }
 }
 
-function recordCareerStat(killsD = 0, headsD = 0, winsD = 0) {
+function recordCareerStat(killsD = 0, headsD = 0, winsD = 0, missionsD = 0) {
   const before = {};
   for (const k of Object.keys(SKINS)) before[k] = isSkinUnlocked(k, career);
   career.kills += killsD;
   career.headshots += headsD;
   career.wins += winsD;
+  career.missions += missionsD;
   try { localStorage.setItem('ga_stats', JSON.stringify(career)); } catch { /* noop */ }
   let unlockedNew = null;
   for (const k of Object.keys(SKINS)) {
@@ -393,8 +400,30 @@ function recordCareerStat(killsD = 0, headsD = 0, winsD = 0) {
     showBanner(`¡SKIN ${unlockedNew.name.toUpperCase()} DESBLOQUEADA!`, 'Elegila en el menú de armas', 3200, true);
     sfx.streak();
   }
-  renderSkinList();
+  if (!ui.menu.hidden) renderSkinList(); // en partida no hace falta rehacer el menú en cada baja
+  return unlockedNew;
 }
+
+// ---- Misiones diarias
+const missions = new DailyMissions(localStorage, (m) => {
+  const skin = recordCareerStat(0, 0, 0, 1);
+  if (!skin) showBanner('¡MISIÓN CUMPLIDA!', m.text, 2600, true);
+  sfx.streak();
+  vibrate([40, 40, 80]);
+});
+const missionRows = () => missions.list.map((m) => {
+  const done = m.have >= m.goal;
+  return `<li class="${done ? 'done' : ''}"><span>${done ? '✓ ' : ''}${m.text}</span><b>${m.have}/${m.goal}</b><i style="width:${(m.have / m.goal) * 100}%"></i></li>`;
+}).join('');
+function renderMissions() {
+  missions.refresh();
+  ui.missionList.innerHTML = missionRows();
+  const next = Object.values(SKINS).filter(s => s.req?.stat === 'missions' && s.req.count > career.missions)[0];
+  ui.missionHint.textContent = next
+    ? `Cambian todos los días · Skin ${next.name}: ${career.missions}/${next.req.count} misiones`
+    : `Cambian todos los días · Cumpliste ${career.missions}`;
+}
+renderMissions();
 
 renderSkinList();
 try { renderWeaponPreviews(previewCanvases, state.skin); } catch (e) { console.warn('Sin miniaturas', e); }
@@ -1256,6 +1285,9 @@ function handleHitTest(frame) {
 }
 
 // ---------------------------------------------------------------- Partida
+/** Arma con las cartas de la partida aplicadas (online no hay cartas). */
+const weaponStats = (id) => boostWeapon(WEAPONS[id] || WEAPONS.pistola, state.perks);
+
 function equipWeapon(id) {
   if (weapon) {
     state.ammoBy[weapon.id] = state.ammo;
@@ -1264,7 +1296,7 @@ function equipWeapon(id) {
     if (weapon.flash2) fx.disposeMuzzleFlash(weapon.flash2);
     weapon.ammoDisplay?.dispose();
   }
-  const stats = WEAPONS[id] || WEAPONS.pistola;
+  const stats = weaponStats(id);
   const m = buildWeaponModel(id, true, state.skin);
   weaponRig.add(m.group);
   weapon = {
@@ -1329,7 +1361,7 @@ const HOLSTER_RELOAD_MS = 3000;
 function updateHolsterReload() {
   if (!weapon || !state.holsterAt) return;
   const other = weapon.id === state.primaryId ? state.secondaryId : state.primaryId;
-  const mag = WEAPONS[other]?.mag;
+  const mag = WEAPONS[other] && weaponStats(other).mag;
   if (!mag || (state.ammoBy[other] ?? mag) >= mag) return;
   if (performance.now() - state.holsterAt < HOLSTER_RELOAD_MS) return;
   state.ammoBy[other] = mag;
@@ -1386,7 +1418,9 @@ function clearEntities() {
 }
 function newGame() {
   clearEntities();
+  ui.cards.hidden = true;
   Object.assign(state, {
+    maxHp: 100, perks: {}, regenT: 0,
     running: true, hp: 100, score: 0, wave: 0, kills: 0, headshots: 0, shots: 0, hits: 0,
     cooldown: 0, reloading: 0, triggerHeld: false,
     gInv: { frag: 1, flash: 1, ice: 1, fire: 1 }, gType: 'frag', fireZones: [], blindT: 0, pvpFrozenT: 0,
@@ -1408,8 +1442,81 @@ function newGame() {
   }
   updateHUD();
 }
+
+// ---- Cartas entre oleadas (offline)
+let cardChoices = [];
+let cardsOpenAt = 0;
+function openCards() {
+  cardChoices = drawCards(state.perks, state.wave);
+  if (!cardChoices.length) return false; // ya tiene todas
+  setScope(false);
+  cancelAimGrenade();
+  state.triggerHeld = false;
+  state.phase = 'cards';
+  cardsOpenAt = performance.now();
+  ui.cardsTitle.textContent = `Oleada ${state.wave} superada`;
+  ui.cardsList.innerHTML = cardChoices.map((k, i) => {
+    const c = CARDS[k], lv = state.perks[k] || 0;
+    return `<button type="button" class="card r${c.rar}" data-i="${i}"><span class="card-ico" aria-hidden="true">${c.icon}</span>
+      <span class="card-txt"><b>${c.name}</b><small>${c.desc}</small></span>
+      <span class="card-lv">${RARITY[c.rar]}${c.max > 1 ? `<br>Nivel ${lv + 1}/${c.max}` : ''}</span></button>`;
+  }).join('');
+  showBanner('', '', 0);
+  document.body.classList.remove('low-hp');
+  ui.cards.hidden = false;
+  sfx.pickup();
+  return true;
+}
+
+function chooseCard(i) {
+  const key = cardChoices[i];
+  // Medio segundo de gracia: el dedo que venía disparando no elige sin querer
+  if (state.phase !== 'cards' || !key || performance.now() - cardsOpenAt < 500) return;
+  state.perks[key] = (state.perks[key] || 0) + 1;
+  if (key === 'vida') {
+    state.maxHp += 25;
+    state.hp = Math.min(state.maxHp, state.hp + 40);
+  } else if (key === 'mochila') for (const t of GRENADE_ORDER) addGrenade(t);
+  ui.cards.hidden = true;
+  state.phase = 'play';
+  // Las dos armas quedan cargadas y con las mejoras puestas
+  state.ammoBy = {};
+  state.reloading = 0;
+  weapon.stats = weaponStats(weapon.id);
+  state.ammo = weapon.stats.mag;
+  ui.mag.textContent = weapon.stats.mag;
+  ui.ammoPips.innerHTML = '<i></i>'.repeat(Math.min(weapon.stats.mag, 30));
+  sfx.streak();
+  vibrate(30);
+  missions.event('card');
+  nextWave();
+  state.waveDelay = 2.5;
+}
+ui.cardsList.addEventListener('click', (e) => {
+  const b = e.target.closest('.card');
+  if (b) chooseCard(+b.dataset.i);
+});
+
+/** Efectos continuos de las cartas: enemigos quemándose. */
+function updatePerkEffects(dt) {
+  if (!state.perks.fuego) return;
+  for (const e of state.enemies) {
+    if (!e.alive || !(e.burnT > 0)) continue;
+    e.burnT -= dt;
+    e.burnTick = (e.burnTick ?? 0.5) - dt;
+    const c = e.centerWorld(tmpV);
+    if (Math.random() < dt * 14) fx.sparks.emit({
+      pos: { x: c.x + (Math.random() - 0.5) * 0.35, y: c.y + (Math.random() - 0.5) * 0.7, z: c.z + (Math.random() - 0.5) * 0.35 },
+      vel: { x: 0, y: 0.9, z: 0 }, color: Math.random() < 0.5 ? 0xffb030 : 0xff4a10, size: 0.14, sizeEnd: 0.02, life: 0.4, alphaStart: 0.9,
+    });
+    if (e.burnTick <= 0) { e.burnTick = 0.5; registerHit(e, 4 + 3 * state.perks.fuego); }
+  }
+}
+
 function nextWave() {
   state.wave++;
+  if (!state.coop) missions.event('wave', { wave: state.wave });
+  if (state.perks.mochila) for (let i = 0; i < state.perks.mochila; i++) addGrenade(randomGrenadeType());
   state.bossSpawnedThisWave = false;
   const swarm = THEMES[state.theme]?.swarm ?? 1;
   state.spawnQueue = Math.round(Math.min(2 + state.wave, 12) * swarm);
@@ -1478,6 +1585,9 @@ function spawnEnemy(typeOverride = null, bossOverride = false, nearPos = null) {
 
   const enemy = new Enemy(scene, pos, {
     type,
+    special: !state.coop,
+    // Desde la oleada 4 aguantan un poco más, para acompañar las cartas
+    hpMult: state.coop ? 1 : Math.min(2.4, 1 + Math.max(0, n - 3) * 0.06),
     stopDist: ar ? 1.8 + Math.random() * 1.2 : 3.5 + Math.random() * 2,
     meleeDist: ar ? 0.9 : 1.5,
     speed: (ar ? 0.45 : 0.8) + n * 0.04,
@@ -1489,7 +1599,7 @@ function spawnEnemy(typeOverride = null, bossOverride = false, nearPos = null) {
   (sfx[`spawn_${cfg.model}`] || sfx.spawn)();
 
   if (cfg.boss) {
-    showBanner(`¡${cfg.name}!`, cfg.bossText || '', 2600, true);
+    showBanner(`¡${cfg.name}!`, (!state.coop && bossTip(type)) || cfg.bossText || '', 3200, true);
     sfx.boss();
   }
   return enemy;
@@ -1528,7 +1638,7 @@ function collectPickup(pickup) {
     sfx.pickup();
     flashText(sp.x, sp.y, `+1 ${GRENADES[gt].name.toUpperCase()}`, 'head');
   } else {
-    state.hp = Math.min(100, state.hp + 35);
+    state.hp = Math.max(state.hp, Math.min(state.maxHp, state.hp + 35));
     sfx.heal();
     restartAnim(ui.healFlash, 'show');
     flashText(sp.x, sp.y, '+35 VIDA', 'heal');
@@ -1555,6 +1665,8 @@ function updateWaves(dt) {
       if (state.wave > 0) {
         state.score += 250;
         flashText(window.innerWidth / 2, window.innerHeight * 0.36, '+250 oleada', 'head');
+        updateHUD();
+        if (openCards()) return;
       }
       nextWave();
       state.waveDelay = 2.5;
@@ -1572,9 +1684,19 @@ function addKillFeed(text, head = false) {
   setTimeout(() => d.remove(), 3000);
 }
 
-function registerHit(enemy, dmg, head = false, point = null, impulseDir = null, boom = false) {
-  if (!enemy.alive) return false;
+function registerHit(enemy, dmg, head = false, point = null, impulseDir = null, boom = false, core = false) {
+  if (!enemy.alive || enemy.hidden) return false;
   state.hits++;
+  if (enemy.shield > 0) {
+    // Jefe robot: solo el núcleo (o una explosión, menos) le baja el escudo
+    const r = enemy.absorb(dmg, core, boom);
+    if (r === 'broken') enemyCtx.onBossBroken(enemy, '¡ESCUDO ROTO!');
+    else if (point) {
+      const sp = toScreen(point);
+      flashText(sp.x, sp.y, r === 'core' ? '¡NÚCLEO!' : 'ESCUDO', r === 'core' ? 'head' : 'blocked');
+    }
+    return false;
+  }
   // Online contra bots: el servidor lleva la vida de verdad. Acá se muestra el golpe al instante
   // y la baja (puntos, racha, botín) llega cuando el servidor la confirma.
   const net = state.coop && enemy.netId != null;
@@ -1592,6 +1714,7 @@ function registerHit(enemy, dmg, head = false, point = null, impulseDir = null, 
 
   if (enemy.justDowned) {
     enemy.justDowned = false;
+    enemy.burnT = 0;
     addKillFeed(`${enemy.cfg.name} derribado · ¡se levanta!`);
     if (!state.reviveHintShown) {
       state.reviveHintShown = true;
@@ -1601,7 +1724,11 @@ function registerHit(enemy, dmg, head = false, point = null, impulseDir = null, 
 
   if (killed) {
     enemy.killedHere = true;
-    if (!net) creditKill(enemy, head, boom);
+    if (enemy.isEgg) {
+      state.score += enemy.cfg.points;
+      addKillFeed('Huevo roto');
+      sfx.hit();
+    } else if (!net) creditKill(enemy, head, boom);
   }
   return killed;
 }
@@ -1622,6 +1749,13 @@ function creditKill(enemy, head, boom, serverPts = null, serverStreak = null) {
   state.mult = streakMult(state.streak);
 
   const cfg = enemy?.cfg;
+  missions.event('kill', { weapon: weapon?.id, head, boom, model: cfg?.model, boss: !!cfg?.boss });
+  missions.event('streak', { n: state.streak });
+  if (state.perks.robo && state.hp < state.maxHp) state.hp = Math.min(state.maxHp, state.hp + 3 * state.perks.robo);
+  if (state.perks.bomba && enemy && !enemy.isBoss && Math.random() < 0.2 * state.perks.bomba) {
+    const at = enemy.centerWorld(new THREE.Vector3());
+    setTimeout(() => { if (state.running && state.phase === 'play') explodeAt(at, state.mode === 'ar' ? 1.4 : 2, 'fire', true, false); }, 160);
+  }
   if (serverPts == null) {
     const base = (cfg?.points ?? 100) + (boom ? 50 : head ? 50 : 0);
     state.score += Math.round(base * state.mult);
@@ -1645,11 +1779,12 @@ function creditKill(enemy, head, boom, serverPts = null, serverStreak = null) {
   if (!enemy) return;
   const dropPos = enemy.root.position.clone();
   dropPos.y = currentFloorY();
-  const granChance = enemy.isBoss ? 1.0 : cfg.heavy ? 0.6 : 0.16;
+  const luck = 1 + 0.6 * (state.perks.suerte || 0);
+  const granChance = enemy.isBoss ? 1.0 : (cfg.heavy ? 0.6 : 0.16) * luck;
   if (Math.random() < granChance) spawnPickup('grenade', dropPos);
-  else if (Math.random() < (state.coop ? 0.16 : 0.12)) spawnPickup('medkit', dropPos);
+  else if (Math.random() < (state.coop ? 0.16 : 0.12) * luck) spawnPickup('medkit', dropPos);
 }
-function explodeAt(pos, radius = null, palette = 'fire', hurtEnemies = true) {
+function explodeAt(pos, radius = null, palette = 'fire', hurtEnemies = true, hurtSelf = true) {
   const rad = radius ?? (state.mode === 'ar' ? 2.2 : 3.5);
   const floorY = currentFloorY();
   fx.explosion(pos, rad, floorY, palette);
@@ -1685,7 +1820,7 @@ function explodeAt(pos, radius = null, palette = 'fire', hurtEnemies = true) {
   }
 
   // Daño al jugador si está muy cerca
-  if (state.phase === 'play' && !state.coopDown && dCam < rad * 0.9) {
+  if (hurtSelf && state.phase === 'play' && !state.coopDown && dCam < rad * 0.9) {
     const selfDmg = Math.round(35 * (1 - dCam / (rad * 0.9)));
     if (selfDmg > 0) damagePlayer(selfDmg, null);
   }
@@ -2063,10 +2198,13 @@ function tryFire() {
         }
         if (!enemy || hitEnemies.has(enemy)) continue;
         hitEnemies.add(enemy);
-        let dmg = w.damage[part];
+        let dmg = w.damage[part] ?? w.damage.head; // 'core': el núcleo del jefe
+        if (state.perks.critico && Math.random() < 0.1 * state.perks.critico) dmg *= 2;
         if (enemy.frozen) dmg = Math.round(dmg * 1.5); // congelado: más frágil
-        const r = results.get(enemy) || { dmg: 0, head: false, point: hit.point, dir };
+        const r = results.get(enemy) || { dmg: 0, head: false, core: false, parts: new Map(), point: hit.point, dir };
         r.dmg += dmg;
+        r.core = r.core || part === 'core';
+        r.parts.set(hit.object.name, (r.parts.get(hit.object.name) || 0) + dmg);
         r.head = r.head || part === 'head';
         results.set(enemy, r);
         lastPoint = hit.point;
@@ -2090,7 +2228,19 @@ function tryFire() {
     let anyHead = false;
     for (const [enemy, r] of results) {
       if (!enemy.alive) continue;
-      registerHit(enemy, r.dmg, r.head, r.point, r.dir, false);
+      const shielded = enemy.shield > 0;
+      const killed = registerHit(enemy, r.dmg, r.head, r.point, r.dir, false, r.core);
+      if (!state.coop && !shielded && !killed) {
+        if (enemy.react(r.parts, r.dir) === 'arm') {
+          fx.blood(r.point, enemy.cfg.blood ?? 0x5a0606, 20, 0.055);
+          const sp = toScreen(r.point);
+          flashText(sp.x, sp.y - 26, '¡BRAZO!', 'head');
+          sfx.claw();
+          missions.event('arm');
+        }
+        if (state.perks.fuego) enemy.burnT = 2;
+        if (state.perks.hielo && Math.random() < 0.1 * state.perks.hielo) { enemy.freeze(1.6); sfx.freeze(); }
+      }
       anyHead = anyHead || r.head;
     }
     if (results.size) {
@@ -2146,7 +2296,7 @@ function ejectShell(right, up, color, leftHand = false) {
 
 function hitTargets(includeGrenadePickups = false) {
   const list = [];
-  for (const e of state.enemies) if (e.alive) list.push(...e.hitMeshes);
+  for (const e of state.enemies) if (e.alive && !e.hidden) list.push(...e.hitMeshes);
   if (includeGrenadePickups) {
     for (const p of state.pickups) if (p.alive && p.kind === 'grenade') list.push(p.hitMesh);
   }
@@ -2174,11 +2324,22 @@ function showDamageDirection(worldPos) {
 /** Daño al jugador (disparos, golpes, explosiones). */
 function damagePlayer(dmg, fromPos) {
   if (state.phase !== 'play' || state.coopDown) return;
+  if (state.perks.chaleco) dmg = Math.max(1, Math.round(dmg * Math.pow(0.88, state.perks.chaleco)));
   state.hp = Math.max(0, state.hp - dmg);
   sfx.hurt();
   vibrate(120);
   restartAnim(ui.vignette, 'hit', 60);
   if (fromPos) showDamageDirection(fromPos);
+  if (state.hp <= 0 && state.perks.segunda === 1) {
+    state.perks.segunda = 2; // usada
+    state.hp = Math.round(state.maxHp / 2);
+    camera.getWorldPosition(camPos);
+    for (const e of state.enemies) e.stun(5);
+    fx.explosion(camPos.clone().setY(currentFloorY()), 2.5, currentFloorY(), 'flash');
+    restartAnim(ui.healFlash, 'show');
+    showBanner('¡SEGUNDA VIDA!', 'Los enemigos quedaron aturdidos', 2200);
+    sfx.heal();
+  }
   if (state.hp <= 0) gameOver();
   updateHUD();
 }
@@ -2237,6 +2398,33 @@ const enemyCtx = {
     if (alive >= 9) return;
     for (let i = 0; i < count; i++) spawnEnemy(type, false, pos);
   },
+  // Mecánicas de los jefes (offline)
+  spawnBats(pos, n) { return Array.from({ length: n }, () => spawnEnemy('murcielago', false, pos)); },
+  layEggs(boss, n) {
+    if (state.enemies.filter(e => e.alive && e.isEgg).length >= 3) return;
+    const r = state.mode === 'ar' ? 1.0 : 2.1; // en abanico delante de ella, a la vista
+    for (let i = 0; i < n; i++) {
+      const a = boss.root.rotation.y + (i - (n - 1) / 2) * 0.85;
+      const p = boss.root.position.clone();
+      const d = r * (0.85 + Math.random() * 0.3);
+      p.x -= Math.sin(a) * d; p.z -= Math.cos(a) * d; p.y = currentFloorY();
+      fx.dirt(p, 0.4);
+      state.enemies.push(new Egg(scene, p, (at) => { if (state.phase === 'play') spawnEnemy('arana', false, at); }));
+    }
+    sfx.screech();
+  },
+  onRoar() { sfx.boss(); sfx.growl(); fx.shake = Math.max(fx.shake, 0.35); },
+  onShieldUp() { sfx.laserCharge(); showBanner('¡Escudo activado!', 'Apuntale al núcleo del pecho', 1500); },
+  onBossBroken(enemy, text) {
+    const c = enemy.centerWorld(new THREE.Vector3());
+    const sp = toScreen(c);
+    flashText(sp.x, sp.y - 40, text, 'head');
+    fx.impact(c, enemy.cfg.emissive, 0.7);
+    sfx.explosion();
+    vibrate([40, 30, 80]);
+    state.score += 100;
+    updateHUD();
+  },
   onDeathExplode(enemy) {
     // Online, el Tanque explota en todas las pantallas pero solo la de quien lo mató daña a los demás
     // enemigos: si no, ese daño llegaría al servidor una vez por jugador.
@@ -2256,12 +2444,16 @@ function gameOver() {
   trajPoints.visible = false;
   trajRing.visible = false;
   for (const e of state.enemies) e.hideTelegraph();
-  const acc = state.shots ? Math.round((state.hits / state.shots) * 100) : 0;
+  const acc = state.shots ? Math.min(100, Math.round((state.hits / state.shots) * 100)) : 0;
   ui.goTitle.innerHTML = 'GAME <span>OVER</span>';
   ui.goSub.innerHTML = `Llegaste a la oleada <b id="go-wave">${state.wave}</b>`;
   ui.goScore.textContent = state.score;
   ui.goDetail.textContent = `${state.kills} eliminados · ${state.headshots} a la cabeza · ${acc}% de precisión`;
   ui.goStreak.textContent = state.bestStreak >= 2 ? `Mejor racha: ${state.bestStreak} seguidos` : '';
+  const got = Object.entries(state.perks).map(([k, n]) => CARDS[k].icon + (n > 1 && CARDS[k].max > 1 ? `×${n}` : ''));
+  if (got.length) ui.goStreak.textContent += `${ui.goStreak.textContent ? ' · ' : ''}Cartas: ${got.join(' ')}`;
+  ui.goMissions.innerHTML = missionRows();
+  ui.goMissions.hidden = false;
   ui.goRank.hidden = true;
   ui.retry.hidden = false;
   ui.backLobbyBtn.hidden = true;
@@ -2508,7 +2700,7 @@ function handleCoopGameOver(msg) {
 // ---------------------------------------------------------------- HUD
 function updateHUD() {
   const meOnline = state.mode === 'online' ? online.room?.players?.find(p => p.id === online.playerId) : null;
-  const maxHp = meOnline?.maxHp || 100;
+  const maxHp = meOnline?.maxHp || state.maxHp;
   ui.hpValue.textContent = state.hp;
   ui.hpFill.style.width = Math.min(100, (state.hp / maxHp) * 100) + '%';
   ui.hpFill.classList.toggle('low', state.hp <= 30);
@@ -2608,7 +2800,7 @@ function toScreen(p) {
 
 const indicatorPool = [];
 function updateIndicators() {
-  const alive = state.phase === 'play' ? state.enemies.filter(e => e.alive) : [];
+  const alive = state.phase === 'play' ? state.enemies.filter(e => e.alive && !e.hidden) : [];
   while (indicatorPool.length < alive.length) {
     const d = document.createElement('div');
     d.className = 'ind';
@@ -2734,6 +2926,7 @@ renderer.domElement.addEventListener('pointerup', () => {
 
 window.addEventListener('keydown', (e) => {
   if (ui.hud.hidden) return;
+  if (state.phase === 'cards') { chooseCard(['Digit1', 'Digit2', 'Digit3'].indexOf(e.code)); return; }
   if (e.code === 'Space') { e.preventDefault(); if (!state.triggerHeld) { state.triggerHeld = true; tryFire(); } }
   if (e.code === 'KeyR') startReload();
   if (e.code === 'KeyG' && !e.repeat) startAimGrenade();
@@ -2756,6 +2949,12 @@ function exitToMenu() {
   state.running = false;
   state.phase = 'idle';
   state.triggerHeld = false;
+  state.perks = {};
+  state.maxHp = 100;
+  ui.cards.hidden = true;
+  ui.goMissions.hidden = true;
+  renderMissions();
+  renderSkinList();
   if (state.mode === 'online' || online.ws) online.disconnect();
   state.mode = 'camera';
   state.coop = null;
@@ -2857,6 +3056,7 @@ function loop(time, frame) {
       updateHolsterReload();
       updateStatusOverlays(dt);
       updateFireZones(dt);
+      updatePerkEffects(dt);
       if (state.reloading > 0) {
         state.reloading -= dt;
         if (state.reloading <= 0) { state.ammo = weapon.stats.mag; updateHUD(); }
@@ -2969,6 +3169,7 @@ function loop(time, frame) {
     }
     state.enemies = state.enemies.filter(e => !e.removed);
 
+    if (state.phase === 'cards') for (const p of state.pickups) p.life += dt; // no vencen mientras elegís
     for (const p of state.pickups) p.update(dt, camPos);
     state.pickups = state.pickups.filter(p => !p.removed);
 
@@ -3266,6 +3467,6 @@ renderer.setAnimationLoop(loop);
 // Para pruebas automatizadas
 window.__game = {
   state, camera, scene, tryFire, newGame, fx, renderer, career, bloom,
-  autoQ, applyQualityLevel, chooseQuality,
+  autoQ, applyQualityLevel, chooseQuality, missions, chooseCard, openCards, damagePlayer, exitToMenu,
   spawnPickup, throwGrenade, spawnEnemy, collectPickup, selectTheme, selectSkin, selectQuality, equipWeapon, recordCareerStat, online, netEnemies,
 };
