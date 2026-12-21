@@ -6,7 +6,7 @@ import { LookController, requestOrientationPermission } from './look.js';
 import { initAudio, sfx, vibrate } from './audio.js';
 import { setupRenderer, createEnvTexture, CameraEnvProbe, createShadowCatcher, createArena, glowTexture } from './gfx.js';
 import { SelectiveBloom } from './bloom.js';
-import { Pickup } from './pickups.js';
+import { Pickup, buildGrenadeModel } from './pickups.js';
 import { Grenade } from './grenades.js';
 import { PoseDetector } from './pose.js';
 import { OnlineClient } from './online.js';
@@ -402,6 +402,7 @@ try { renderWeaponPreviews(previewCanvases, state.skin); } catch (e) { console.w
 preloadModels(() => {
   try { renderWeaponPreviews(previewCanvases, state.skin); } catch (e) { console.warn('Miniaturas GLB', e); }
   if (state.phase === 'idle') buildShowcase(state.theme);
+  try { prewarmShaders(); } catch (e) { console.warn('prewarm', e); }
   if (weapon && state.running) {
     const savedAmmo = state.ammo;
     equipWeapon(weapon.id);
@@ -466,7 +467,7 @@ ui.lobbyDiff.addEventListener('change', () => online.setRoomSettings({ difficult
 // ---- Calidad gráfica (Normal / Ultra con Bloom selectivo transparente)
 const QUALITIES = {
   normal: { name: 'Normal', desc: 'Máximo rendimiento y batería en cualquier celular' },
-  ultra:  { name: 'Ultra · Bloom', desc: 'Halo luminoso real en visores, láseres, fogonazos y skin Neón' },
+  ultra:  { name: 'Ultra · Bloom', desc: 'Halo luminoso y metales que reflejan el lugar real. Para celulares potentes' },
 };
 state.quality = QUALITIES[localStorage.getItem('ga_quality')] ? localStorage.getItem('ga_quality') : 'normal';
 function selectQuality(key) {
@@ -3077,7 +3078,8 @@ const sunOffset = new THREE.Vector3(4, 10, 3);
 const sunTargetOffset = new THREE.Vector3(4, 10, 3);
 function updateLightEstimate(dt) {
   const videoOn = ui.video.classList.contains('on') && ui.video.readyState >= 2 && !renderer.xr.isPresenting;
-  envProbe.update(dt, ui.video, scene, videoOn);
+  // Reflejos del lugar real: recalcularlos frena la GPU, así que es solo de la calidad Ultra
+  envProbe.update(dt, ui.video, scene, videoOn && state.quality === 'ultra');
   let tHemi = baseLights.hemi, tSun = baseLights.sun, tEnv = baseLights.env;
   let tColor = null;
   sunTargetOffset.set(4, 10, 3);
@@ -3144,7 +3146,7 @@ const WHITE = new THREE.Color(1, 1, 1);
 // ---------------------------------------------------------------- Resolución adaptativa
 // Si el celular no llega a ~45 fps baja la resolución interna; si sobra, la sube.
 const MAX_PR = Math.min(window.devicePixelRatio, 2);
-const perf = { acc: 0, frames: 0, cooldown: 3, pr: renderer.getPixelRatio() };
+const perf = { acc: 0, frames: 0, cooldown: 3, pr: renderer.getPixelRatio(), top: MAX_PR };
 function updateAdaptiveResolution(dt) {
   if (renderer.xr.isPresenting || state.phase !== 'play') return;
   perf.acc += dt;
@@ -3156,8 +3158,11 @@ function updateAdaptiveResolution(dt) {
   perf.frames = 0;
   if (perf.cooldown > 0) return;
   let pr = perf.pr;
-  if (avg > 1 / 42 && pr > 1) pr = Math.max(1, pr - 0.25);
-  else if (avg < 1 / 57 && pr < MAX_PR) pr = Math.min(MAX_PR, pr + 0.25);
+  if (avg > 1 / 42 && pr > 1) {
+    // Esta resolución no le da: queda como techo, así no sube y baja sin parar (cada cambio es un tirón)
+    pr = Math.max(1, pr - 0.25);
+    perf.top = pr;
+  } else if (avg < 1 / 57 && pr < perf.top) pr = Math.min(perf.top, pr + 0.25);
   if (pr !== perf.pr) {
     perf.pr = pr;
     perf.cooldown = 4;
@@ -3168,33 +3173,56 @@ function updateAdaptiveResolution(dt) {
 }
 
 // ---------------------------------------------------------------- Precompilar shaders
-// Compila de antemano todos los materiales (enemigos de cada tipo, efectos, ítems, con y sin niebla)
-// para que la primera aparición de algo no trabe el juego.
+// Dibuja una vez, durante el menú, todo lo que puede aparecer en la partida (con y sin niebla) para que
+// la primera aparición no trabe el juego. Se llama cuando los modelos ya cargaron: si se hace antes,
+// se compilan los materiales equivocados y el tirón vuelve en plena partida.
+const keepWarm = []; // materiales que no se liberan nunca: three.js borra un shader cuando nadie lo usa
 function prewarmShaders() {
+  if (renderer.xr.isPresenting) return;
   const tmp = new THREE.Group();
+  camera.getWorldPosition(tmpV);
+  camera.getWorldDirection(tmpV2);
+  tmp.position.copy(tmpV).addScaledVector(tmpV2, 6);
   scene.add(tmp);
-  const types = ['jefe', 'fantasma', 'zombi', 'escupidor', 'tanque', 'abominacion', 'vampiro', 'conde', 'murcielago', 'arana', 'aranaLaser', 'reina'];
-  const list = types.map((t, i) => new Enemy(tmp, new THREE.Vector3(i - 5, 0, -6), { type: t }));
+  // Un tipo por modelo alcanza: todos comparten el mismo shader
+  const list = ['zombi', 'soldado', 'aranaLaser', 'vampiro', 'murcielago'].map((t) => new Enemy(tmp, new THREE.Vector3(), { type: t }));
   for (const e of list) {
     for (const h of e.halos) h.visible = true;
-    if (e.attackHalos) for (const ah of e.attackHalos) ah.visible = true;
+    for (const o of [e.laser, e.laserGlow, e.hpGroup]) if (o) o.visible = true;
+    e.muzzleSprite.visible = true;
   }
-  const pk = [new Pickup(tmp, new THREE.Vector3(0, 0, -4), 'grenade'), new Pickup(tmp, new THREE.Vector3(1, 0, -4), 'medkit')];
-  const prevShadow = shadowCatcher.visible;
+  const extras = [
+    ...['frag', 'flash', 'ice', 'fire'].map((t) => buildGrenadeModel(t)),
+    ...[state.primaryId, state.secondaryId].map((id) => buildWeaponModel(id, true, state.skin).group),
+  ];
+  tmp.add(...extras);
+  const pk = new Pickup(tmp, new THREE.Vector3(), 'medkit');
+  tmp.traverse((o) => { o.frustumCulled = false; });
+
+  const prev = { catcher: shadowCatcher.visible, arena: arena.visible, fog: scene.fog };
   shadowCatcher.visible = true;
+  arena.visible = true;
   fx.prewarm(() => {
-    renderer.compile(scene, camera);
-    const fog = scene.fog;
+    bloom.render(scene, camera);
     scene.fog = null;
-    renderer.compile(scene, camera);
-    scene.fog = fog;
+    bloom.render(scene, camera);
   });
-  shadowCatcher.visible = prevShadow;
+  scene.fog = prev.fog;
+  shadowCatcher.visible = prev.catcher;
+  arena.visible = prev.arena;
+
+  // El material de los enemigos es propio de cada uno: se guarda uno vivo para que el shader no se borre
+  if (!keepWarm.length) {
+    const e = list[0];
+    for (const m of [e.mainMat, e.laser?.material, e.hpFill.material]) if (m) { m.dispose = () => {}; keepWarm.push(m); }
+    const l = list[1];
+    for (const m of [l.laser.material, l.laserGlow.material]) { m.dispose = () => {}; keepWarm.push(m); }
+  }
   for (const e of list) e.dispose();
-  for (const p of pk) p.dispose();
+  pk.dispose();
   scene.remove(tmp);
+  bloom.render(scene, camera); // tapa el cuadro de prueba antes de que se vea
 }
-try { prewarmShaders(); } catch (e) { console.warn('prewarm', e); }
 
 renderer.setAnimationLoop(loop);
 

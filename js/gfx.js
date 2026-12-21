@@ -5,6 +5,9 @@ const glowCache = new Map();
 const surfaceCanvasCache = new Map();
 const surfaceTexCache = new Map();
 
+// Mismo tamaño para los reflejos fijos y los de la cámara: si difieren, three.js recompila TODOS los shaders al cambiar.
+const ENV_SIZE = 128;
+
 /** Configura el renderer con tone mapping ACES y sombras PCF. */
 export function setupRenderer(renderer) {
   renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -49,7 +52,7 @@ export function createEnvTexture(renderer) {
   light.position.set(0, 2.5, 0);
   envScene.add(light);
 
-  const rt = pmrem.fromScene(envScene, 0.035);
+  const rt = pmrem.fromScene(envScene, 0.035, 0.1, 100, { size: ENV_SIZE });
   pmrem.dispose();
   envScene.traverse(o => {
     if (o.isMesh) { o.geometry.dispose(); o.material.dispose(); }
@@ -59,7 +62,7 @@ export function createEnvTexture(renderer) {
 
 /**
  * Mapa de reflejos (IBL) en vivo a partir del video de la cámara trasera.
- * Cada ~1.4 s muestrea el entorno real en un canvas equirectangular chico (64x32)
+ * Cada 6 s muestrea el entorno real en un canvas equirectangular chico
  * y genera un PMREM liviano para que cromo, oro y metales reflejen el lugar real.
  */
 export class CameraEnvProbe {
@@ -69,8 +72,8 @@ export class CameraEnvProbe {
     this.pmrem = new THREE.PMREMGenerator(renderer);
     this.pmrem.compileEquirectangularShader();
     this.canvas = document.createElement('canvas');
-    this.canvas.width = 64;
-    this.canvas.height = 32;
+    this.canvas.width = ENV_SIZE * 4;
+    this.canvas.height = ENV_SIZE * 2;
     this.ctx = this.canvas.getContext('2d', { willReadFrequently: false });
     this.tex = new THREE.CanvasTexture(this.canvas);
     this.tex.mapping = THREE.EquirectangularReflectionMapping;
@@ -90,10 +93,12 @@ export class CameraEnvProbe {
     }
     this.timer -= dt;
     if (this.timer > 0) return;
-    this.timer = 1.4;
+    this.timer = 6;
     try {
       const ctx = this.ctx;
       // Franja central: video reflejado en espejo para continuidad horizontal 360°
+      ctx.save();
+      ctx.scale(this.canvas.width / 64, this.canvas.height / 32);
       ctx.save();
       ctx.filter = 'blur(1.5px) saturate(1.15) brightness(1.15)';
       ctx.drawImage(videoEl, 0, 0, 32, 32);
@@ -112,12 +117,11 @@ export class CameraEnvProbe {
       botGrd.addColorStop(1, 'rgba(10,12,18,0.45)');
       ctx.fillStyle = botGrd;
       ctx.fillRect(0, 22, 64, 10);
+      ctx.restore();
 
       this.tex.needsUpdate = true;
-      const nextRT = this.pmrem.fromEquirectangular(this.tex);
-      scene.environment = nextRT.texture;
-      if (this.currentRT) this.currentRT.dispose();
-      this.currentRT = nextRT;
+      this.currentRT = this.pmrem.fromEquirectangular(this.tex, this.currentRT);
+      scene.environment = this.currentRT.texture;
       this.active = true;
     } catch {
       // ignorar si el frame de video no está listo

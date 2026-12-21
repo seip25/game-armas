@@ -55,7 +55,12 @@ js/main.js        Juego: modos de cámara, oleadas, disparo, granadas, HUD
 js/gfx.js         Renderer, entorno PBR, sombras, arena 3D y geometrías
 js/particles.js   Sistema de partículas GPU (chispas y humo)
 js/weapons.js     Estadísticas y modelos 3D detallados de las armas
-js/enemies.js     Enemigos: temas, modelos (robot, zombi, vampiro, murciélago, araña) y habilidades
+js/enemies.js     Enemigos: temas, habilidades y animación
+js/enemyModels.js Modelos de enemigos: material único, colores y variantes por tipo
+js/models.js      Carga de modelos GLB y skins; une las piezas de armas e ítems
+js/bloom.js       Brillo de la calidad Ultra
+models/           Modelos GLB (enemigos, armas, ítems)
+tools/blender/    Scripts que generan los enemigos en Blender (build_all.py exporta los cinco)
 js/online.js      Cliente WebSocket (salas, reconexión, modos contra bots)
 js/spectate.js    Transmisión en vivo para espectadores (WebRTC)
 js/pose.js        Detección de personas (MediaPipe Pose) para el online

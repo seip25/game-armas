@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader } from '../vendor/GLTFLoader.js';
+import { mergeGeometries } from '../vendor/BufferGeometryUtils.js';
 import { surfaceTex, applyRim } from './gfx.js';
 
 export const WEAPON_GLBS = ['pistola', 'revolver', 'subfusil', 'rifle', 'escopeta', 'francotirador'];
@@ -32,6 +33,43 @@ function markSharedGeos(root) {
   });
 }
 
+// Nodos que el juego mueve o usa como referencia: no se fusionan con el resto.
+const PIVOTS = new Set(['Muzzle', 'EjectPort', 'Slide', 'Pump', 'Bolt', 'Hammer']);
+
+/**
+ * Une las piezas que se mueven juntas y comparten material en una sola malla.
+ * Un arma pasa de 23-43 dibujos por cuadro a unos 10, y se ve igual.
+ */
+function mergeByMaterial(root) {
+  root.updateMatrixWorld(true);
+  const groups = new Map();
+  const inv = new THREE.Matrix4();
+  root.traverse((o) => {
+    if (!o.isMesh) return;
+    let piv = o;
+    while (piv !== root && !PIVOTS.has(piv.name)) piv = piv.parent;
+    const key = `${piv.uuid}|${o.material?.name || o.material?.uuid}|${Object.keys(o.geometry.attributes).sort()}`;
+    if (!groups.has(key)) groups.set(key, { piv, mat: o.material, meshes: [] });
+    groups.get(key).meshes.push(o);
+  });
+  for (const { piv, mat, meshes } of groups.values()) {
+    if (meshes.length < 2) continue;
+    inv.copy(piv.matrixWorld).invert();
+    const geos = meshes.map(m => m.geometry.clone().applyMatrix4(new THREE.Matrix4().multiplyMatrices(inv, m.matrixWorld)));
+    const geo = mergeGeometries(geos);
+    if (!geo) continue;
+    // Si el propio pivote era una malla (corredera, cerrojo...) sigue siendo el nodo que se anima
+    const host = meshes.includes(piv) ? piv : null;
+    for (const m of meshes) if (m !== host && !m.children.length) m.removeFromParent();
+    if (host) host.geometry = geo;
+    else {
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.name = `${mat?.name || 'pieza'}_unida`;
+      piv.add(mesh);
+    }
+  }
+}
+
 /** Precarga todos los modelos 3D exportados desde Blender (armas, enemigos, manos, granadas y botiquín). */
 export function preloadModels(onReady) {
   if (loaded) { onReady?.(); return Promise.resolve(); }
@@ -43,6 +81,7 @@ export function preloadModels(onReady) {
   for (const id of WEAPON_GLBS) {
     jobs.push(new Promise((resolve) => {
       loader.load(`./models/weapons/${id}.glb`, (gltf) => {
+        mergeByMaterial(gltf.scene);
         markSharedGeos(gltf.scene);
         WEAPON_CACHE[id] = gltf.scene;
         resolve();
@@ -67,6 +106,7 @@ export function preloadModels(onReady) {
   for (const id of PROP_GLBS) {
     jobs.push(new Promise((resolve) => {
       loader.load(`./models/props/${id}.glb`, (gltf) => {
+        mergeByMaterial(gltf.scene);
         markSharedGeos(gltf.scene);
         PROP_CACHE[id] = gltf.scene;
         resolve();
@@ -189,6 +229,7 @@ export function getWeaponSkinMats(skinKey = 'tactico') {
 
 // ======================================================================= Materiales compartidos de props (manos, granadas, botiquín)
 let PROP_MATS = null;
+const AO_MATS = new Map();
 function getPropMats() {
   if (PROP_MATS) return PROP_MATS;
   const stipple = surfaceTex('stippledPolymer', 3, 3);
@@ -253,25 +294,8 @@ export function cloneWeaponGLB(id, skinKey = 'tactico', dualLeft = false) {
   return { group, muzzle, ejectPort, slide, pump, bolt, hammer };
 }
 
-/** Clona un enemigo GLB ya cargado y remapea sus materiales al arquetipo/subtipo (con soporte AO por vértice). */
-export function cloneEnemyGLB(modelKey, matMap) {
-  const src = ENEMY_CACHE[modelKey];
-  if (!src) return null;
-
-  const root = src.clone(true);
-  const nodes = {};
-
-  root.traverse((o) => {
-    if (o.name) nodes[o.name] = o;
-    if (!o.isMesh) return;
-    const mName = o.material?.name || '';
-    if (matMap[mName]) {
-      o.material = matMap[mName];
-    }
-  });
-
-  return { root, nodes };
-}
+/** Escena original de un enemigo (la arma enemyModels.js). */
+export function enemySource(modelKey) { return ENEMY_CACHE[modelKey] || null; }
 
 /** Clona un prop GLB de Blender (hand_right, hand_support, grenade_*, medkit). */
 export function clonePropGLB(propKey, customMats = null) {
@@ -288,8 +312,14 @@ export function clonePropGLB(propKey, customMats = null) {
       o.material = baseMats[mName];
     } else if (o.material && o.geometry?.attributes?.color) {
       // Habilitar AO horneado manteniendo el material PBR exportado por Blender
-      o.material = o.material.clone();
-      o.material.vertexColors = true;
+      // (una sola copia por material: antes se creaba una por granada y quedaban sin liberar)
+      const base = o.material;
+      if (!AO_MATS.has(base)) {
+        const m = base.clone();
+        m.vertexColors = true;
+        AO_MATS.set(base, m);
+      }
+      o.material = AO_MATS.get(base);
     }
   });
   return root;
