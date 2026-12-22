@@ -68,6 +68,7 @@ tools/blender/    Scripts que generan los enemigos en Blender (build_all.py expo
 js/online.js      Cliente WebSocket (salas, reconexión, modos contra bots)
 js/spectate.js    Transmisión en vivo para espectadores (WebRTC)
 js/pose.js        Detección de personas (MediaPipe Pose) para el online
+js/target.js      Fijar al rival en 1 vs 1 y duelo: reconoce su ropa y descarta a quien no juega
 server/index.js   Servidor WebSocket en Bun
 js/pickups.js     Granadas y botiquines en el piso
 js/grenades.js    Física y temporizador de granadas lanzadas
@@ -89,6 +90,8 @@ Salas con código, contraseña opcional y link para compartir (WhatsApp). Servid
 | **Horda cooperativa** (30, 50, 100 o 150) | Entre todos eliminan la misma horda. Aparecen jefes a mitad de camino. Si caen todos a la vez, gana la horda. |
 
 En los modos contra bots los enemigos son **compartidos**: el servidor decide cuáles aparecen, cuánta vida tienen y quién los mató, y cada celular los dibuja en su propio espacio (no coinciden en el lugar físico). Si otro jugador le pega a un enemigo, ves bajar su vida; si lo mata, desaparece también en tu pantalla. Con más jugadores aparecen más enemigos a la vez. Se puede entrar a mitad de partida.
+
+**Fijar al rival (1 vs 1 y Duelo del Oeste)**: al empezar, cada jugador apunta a su rival y toca **FIJAR** (menos de un segundo). El juego recuerda los colores de su ropa de arriba y de abajo, y desde ahí los tiros y granadas solo cuentan contra esa persona. El resto aparece con un marco gris y "NO JUEGA". En 1 vs 1 los tiros valen cuando los dos fijaron (o a los 45 s). Si cambia mucho la luz o se fijó a otra persona, **↺ Fijar rival** lo repite. Todo se calcula en el celular. Límite: si alguien que mira está vestido casi igual que el rival, se pueden confundir. Los umbrales están al principio de `js/target.js`.
 
 **Granadas contra personas**: la granada se tira igual que contra bots; si al explotar el detector ve a un rival cerca de la explosión, el servidor le aplica el efecto: explosiva 55 de daño, incendiaria 35, hielo 15 y no puede disparar por 2,5 s, cegadora pantalla blanca 3,5 s.
 

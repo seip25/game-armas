@@ -85,6 +85,9 @@ export class OnlineClient {
           this.cb.onStatus?.(msg);
         } else if (msg.type === 'near_miss') {
           this.cb.onNearMiss?.(msg);
+        } else if (msg.type === 'fight_start') {
+          this.room = msg.room;
+          this.cb.onFightStart?.(msg);
         } else if (msg.type === 'duel_wait') {
           this.room = msg.room;
           this.cb.onDuelWait?.(msg);
@@ -235,6 +238,11 @@ export class OnlineClient {
 
   sendMiss() {
     this.send({ type: 'miss' });
+  }
+
+  /** Ya fijó a su rival (1 vs 1). La pelea arranca cuando lo hicieron los dos. */
+  sendScanDone() {
+    this.send({ type: 'scan_done' });
   }
 
   sendDuelReady(ready) {

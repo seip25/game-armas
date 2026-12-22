@@ -20,9 +20,12 @@ const GRENADE_EFFECTS = {
   flash: { dmg: 0, status: 'blind', ms: 3500 },
 };
 const ROUND_PAUSE_MS = 4000;
+// Si un jugador no logra fijar al rival, la pelea arranca igual después de este tiempo.
+const SCAN_LIMIT_MS = 45000;
 
 const MODES = {
-  '1v1': { kind: 'pvp', maxPlayers: 2, scoreLimit: 5, minPlayers: 2 },
+  // 1v1: antes de pelear cada uno fija a su rival con la cámara (js/target.js).
+  '1v1': { kind: 'pvp', maxPlayers: 2, scoreLimit: 5, minPlayers: 2, scan: true },
   teams: { kind: 'pvp', maxPlayers: 12, scoreLimit: 10, minPlayers: 2 },
   ffa: { kind: 'pvp', maxPlayers: 12, scoreLimit: 8, minPlayers: 2 },
   // Eliminación: sin reaparecer hasta la próxima ronda; gana la ronda el último en pie.
@@ -163,6 +166,7 @@ function serializeRoom(room) {
     totalKills: room.totalKills,
     round: room.round || 0,
     duelPhase: room.duelPhase || null,
+    scanPhase: !!room.scanPhase,
     remainingMs: room.endsAt ? Math.max(0, room.endsAt - Date.now()) : null,
     startInMs: room.botStartAt ? Math.max(0, room.botStartAt - Date.now()) : null,
     hasPassword: Boolean(room.password),
@@ -177,6 +181,7 @@ function serializeRoom(room) {
       team: p.team,
       role: p.role || null,
       duelReady: !!p.duelReady,
+      scanned: !!p.scanned,
       shirtColor: p.shirtColor,
       hp: p.hp,
       maxHp: p.role === 'zombie' ? 200 : 100,
@@ -410,10 +415,20 @@ function clearRoomTimers(room) {
   if (room.timer) { clearTimeout(room.timer); room.timer = null; }
   if (room.roundTimer) { clearTimeout(room.roundTimer); room.roundTimer = null; }
   if (room.duelTimer) { clearTimeout(room.duelTimer); room.duelTimer = null; }
+  if (room.scanTimer) { clearTimeout(room.scanTimer); room.scanTimer = null; }
+  room.scanPhase = false;
   room.endsAt = null;
   room.botStartAt = null;
   room.duelPhase = null;
   if (room.bots) room.bots.clear();
+}
+
+/** 1v1: los dos fijaron a su rival (o se acabó el tiempo) y empiezan a valer los tiros. */
+function startFight(room) {
+  if (room.scanTimer) { clearTimeout(room.scanTimer); room.scanTimer = null; }
+  if (!room.scanPhase || room.status !== 'playing' || !rooms.has(room.id)) return;
+  room.scanPhase = false;
+  broadcast(room, { type: 'fight_start', room: serializeRoom(room) });
 }
 
 function ranking(room) {
@@ -543,6 +558,7 @@ function newPlayer(ws, id, msg, team) {
     team,
     role: null,
     duelReady: false,
+    scanned: false,
     shirtColor: sanitizeColor(msg.shirtColor),
     hp: 100,
     alive: true,
@@ -797,6 +813,11 @@ function handleMessage(ws, raw) {
       p.lastKillAt = 0;
       p.role = null;
       p.duelReady = false;
+      p.scanned = false;
+    }
+    if (MODES[room.mode].scan) {
+      room.scanPhase = true;
+      room.scanTimer = setTimeout(() => startFight(room), SCAN_LIMIT_MS);
     }
     if (MODES[room.mode].duel) {
       room.duelPhase = 'holster';
@@ -920,7 +941,7 @@ function handleMessage(ws, raw) {
 
   if (msg.type === 'hit') {
     if (MODES[room.mode].kind !== 'pvp') return;
-    if (room.status !== 'playing' || !player.alive) return;
+    if (room.status !== 'playing' || room.scanPhase || !player.alive) return;
     if (MODES[room.mode].duel && room.duelPhase !== 'draw') return;
     const zone = msg.zone === 'head' ? 'head' : 'body';
     const wId = sanitizeWeapon(msg.weaponId || player.weaponId);
@@ -932,6 +953,14 @@ function handleMessage(ws, raw) {
     if (MODES[room.mode].duel) dmg = 100;
     else if (room.mode === 'infection' && player.role === 'zombie') dmg = zone === 'head' ? 100 : 50;
     applyPvpDamage(room, player, victim, dmg, zone, { killcam });
+    return;
+  }
+
+  if (msg.type === 'scan_done') {
+    if (!room.scanPhase || room.status !== 'playing') return;
+    player.scanned = true;
+    if (Array.from(room.players.values()).every((p) => p.scanned)) startFight(room);
+    else broadcast(room, { type: 'room_state', room: serializeRoom(room) });
     return;
   }
 
@@ -974,7 +1003,7 @@ function handleMessage(ws, raw) {
   }
 
   if (msg.type === 'grenade') {
-    if (MODES[room.mode].kind !== 'pvp' || room.status !== 'playing' || !player.alive) return;
+    if (MODES[room.mode].kind !== 'pvp' || room.status !== 'playing' || room.scanPhase || !player.alive) return;
     const effect = GRENADE_EFFECTS[msg.kind];
     if (!effect) return;
     const victim = pickVictim(room, player, msg.detectedColor);
