@@ -20,20 +20,51 @@ const GRENADE_EFFECTS = {
   flash: { dmg: 0, status: 'blind', ms: 3500 },
 };
 const ROUND_PAUSE_MS = 4000;
+// Si un jugador no logra fijar a sus rivales, la pelea arranca igual después de este tiempo.
+const SCAN_LIMIT_MS = 45000;
+const SCAN_EXTRA_MS = 20000;   // por cada rival de más (todos contra todos)
+// Con más jugadores fijar a cada uno se hace eterno: la sala usa el color de remera, como antes.
+const FFA_SCAN_MAX_PLAYERS = 5;
+
+// Al reaparecer (1 vs 1 y todos contra todos) no se recibe daño. Se pierde al disparar.
+const SHIELD_MS = 3000;
+// Todos contra todos: el que va primero lleva la corona desde esta cantidad de puntos y vale el doble.
+const CROWN_FROM = 2;
+
+// Daño según la distancia estimada: [metros, multiplicador]. Entre puntos se interpola.
+const FALLOFF = {
+  escopeta: [[2.5, 1.4], [5, 1], [10, 0.3]],
+  subfusil: [[4, 1.15], [10, 0.5]],
+  dobles: [[4, 1.1], [10, 0.55]],
+  pistola: [[6, 1], [14, 0.6]],
+  revolver: [[7, 1], [15, 0.7]],
+  rifle: [[8, 1], [16, 0.75]],
+  francotirador: [[3, 0.6], [7, 1]],
+};
+
+// Duelo del Oeste
+const DUEL_FOULS_TO_LOSE = 2;    // adelantarse: primero un aviso, después se pierde la ronda
+const DUEL_WINDOW_MS = 450;      // espera al tiro del otro: gana quien tardó menos, no el de mejor internet
+const DUEL_DRAW_LIMIT_MS = 12000; // sin aciertos en este tiempo se repite la ronda
+const DUEL_HOLD_MS = 2500;       // pausa después de una falta o de una ronda repetida
+const DUEL_MAX_LAG_MS = 1500;    // ida y vuelta máxima que se le reconoce a un celular
+const DUEL_MIN_REACTION_MS = 100;
 
 const MODES = {
-  '1v1': { kind: 'pvp', maxPlayers: 2, scoreLimit: 5, minPlayers: 2 },
+  // scan: antes de pelear cada uno fija a sus rivales con la cámara (js/target.js).
+  // 1v1: al mejor de 3 sets (scoreLimit = sets para ganar) de setGoal bajas cada uno.
+  '1v1': { kind: 'pvp', maxPlayers: 2, scoreLimit: 2, setGoal: 3, minPlayers: 2, scan: true, shield: true, falloff: true },
   teams: { kind: 'pvp', maxPlayers: 12, scoreLimit: 10, minPlayers: 2 },
-  ffa: { kind: 'pvp', maxPlayers: 12, scoreLimit: 8, minPlayers: 2 },
+  ffa: { kind: 'pvp', maxPlayers: 12, scoreLimit: 8, minPlayers: 2, scan: true, shield: true, falloff: true },
   // Eliminación: sin reaparecer hasta la próxima ronda; gana la ronda el último en pie.
   elim: { kind: 'pvp', maxPlayers: 12, scoreLimit: 3, minPlayers: 2, rounds: true },
-  // Duelo del Oeste: 1v1 al mejor de 3 rondas. Bajan el celular, señal aleatoria y el primer tiro mata.
+  // Duelo del Oeste: 1v1 a 3 rondas ganadas. Bajan el celular, señal aleatoria, una sola bala y gana el más rápido.
   duel: { kind: 'pvp', maxPlayers: 2, scoreLimit: 3, minPlayers: 2, rounds: true, duel: true },
   // Infección: 1 zombi (200 HP) vs humanos (100 HP) durante 90 s; humano eliminado se vuelve zombi.
   infection: { kind: 'pvp', maxPlayers: 12, scoreLimit: 0, minPlayers: 2, infection: true },
   // Cooperativos / contra bots: cada celular pelea contra sus propios bots y el servidor suma.
-  race: { kind: 'bots', maxPlayers: 8, scoreLimit: 0, minPlayers: 1 },
-  horde: { kind: 'bots', maxPlayers: 6, scoreLimit: 0, minPlayers: 1 },
+  race: { kind: 'bots', maxPlayers: 10, scoreLimit: 0, minPlayers: 1 },
+  horde: { kind: 'bots', maxPlayers: 10, scoreLimit: 0, minPlayers: 1 },
 };
 
 const THEMES = new Set(['zombis', 'robots', 'aranas', 'vampiros', 'mixto']);
@@ -106,7 +137,7 @@ const BOT_MAX_ALIVE = 14;
 const BOT_SPAWN_MIN_MS = 1200;
 const BOT_SPAWN_RAND_MS = 900;
 // Cuantos más jugadores, más fácil: la espera se acorta de a poco (índice = cantidad de jugadores).
-const BOT_SPAWN_DELAY_BY_PLAYERS = [1, 1, 0.85, 0.72, 0.62, 0.55];
+const BOT_SPAWN_DELAY_BY_PLAYERS = [1, 1, 0.85, 0.72, 0.62, 0.55, 0.5, 0.46, 0.42, 0.39, 0.36];
 // Y entran algunos más a la vez: +30 % por cada jugador extra.
 const BOT_ALIVE_PER_EXTRA_PLAYER = 0.3;
 const BOT_COUNTDOWN_MS = 3000;
@@ -163,6 +194,11 @@ function serializeRoom(room) {
     totalKills: room.totalKills,
     round: room.round || 0,
     duelPhase: room.duelPhase || null,
+    scanPhase: !!room.scanPhase,
+    scan: !!room.scan,
+    setGoal: MODES[room.mode].setGoal || null,
+    leaderId: room.leaderId || null,
+    maxPlayers: MODES[room.mode].maxPlayers,
     remainingMs: room.endsAt ? Math.max(0, room.endsAt - Date.now()) : null,
     startInMs: room.botStartAt ? Math.max(0, room.botStartAt - Date.now()) : null,
     hasPassword: Boolean(room.password),
@@ -177,6 +213,12 @@ function serializeRoom(room) {
       team: p.team,
       role: p.role || null,
       duelReady: !!p.duelReady,
+      scanned: !!p.scanned,
+      playing: !!p.playing,
+      shieldMs: Math.max(0, (p.shieldUntil || 0) - Date.now()),
+      setKills: p.setKills || 0,
+      fouls: p.fouls || 0,
+      rematch: !!p.rematch,
       shirtColor: p.shirtColor,
       hp: p.hp,
       maxHp: p.role === 'zombie' ? 200 : 100,
@@ -267,6 +309,9 @@ function finalizeRemove(roomId, playerId) {
   if (room.status === 'playing' && room.mode === 'horde') checkHordeWipe(room);
   if (room.status === 'playing' && MODES[room.mode].rounds) checkRoundEnd(room);
   if (room.status === 'playing' && room.mode === 'infection') checkInfectionEnd(room);
+  updateLeader(room);
+  checkScans(room);
+  if (checkRematch(room)) return;
 
   broadcast(room, { type: 'room_state', room: serializeRoom(room) });
 }
@@ -294,8 +339,12 @@ function checkRoundEnd(room) {
   if (room.status !== 'playing' || room.roundOver) return;
   const alive = Array.from(room.players.values()).filter((p) => p.alive && p.connected !== false);
   if (alive.length > 1) return;
+  finishRound(room, alive[0] || null);
+}
+
+/** Cierra una ronda (eliminación, duelo) o un set (1 vs 1): suma, y arranca la siguiente o termina. */
+function finishRound(room, winner) {
   room.roundOver = true;
-  const winner = alive[0] || null;
   if (winner) winner.wins = (winner.wins || 0) + 1;
   if (winner && winner.wins >= room.scoreLimit) {
     room.status = 'finished';
@@ -319,15 +368,58 @@ function startRound(room, n) {
   room.roundOver = false;
   if (room.duelTimer) { clearTimeout(room.duelTimer); room.duelTimer = null; }
   room.duelPhase = MODES[room.mode].duel ? 'holster' : null;
+  room.duelShots = new Map();
+  room.duelHoldUntil = 0;
   for (const p of room.players.values()) {
+    if (p.respawnTimer) { clearTimeout(p.respawnTimer); p.respawnTimer = null; }
     p.hp = 100;
     p.alive = true;
+    p.playing = true;
     p.duelReady = false;
+    p.fouls = 0;
+    p.setKills = 0;
+    p.shieldUntil = 0;
   }
   broadcast(room, { type: 'round_start', round: n, room: serializeRoom(room) });
 }
 
 /** Daño de un jugador a otro (disparo o granada). Maneja muerte, puntaje, fin de partida y reaparición. */
+/** Todos contra todos: quién lleva la corona. En un empate la conserva el que ya la tenía. */
+function updateLeader(room) {
+  if (room.mode !== 'ffa') { room.leaderId = null; return; }
+  const list = Array.from(room.players.values()).filter((p) => p.playing);
+  const top = Math.max(0, ...list.map((p) => p.score));
+  const first = list.filter((p) => p.score === top);
+  if (top < CROWN_FROM) room.leaderId = null;
+  else if (first.length === 1) room.leaderId = first[0].id;
+  else if (!first.some((p) => p.id === room.leaderId)) room.leaderId = null;
+}
+
+function falloff(weaponId, dist) {
+  const pts = FALLOFF[weaponId];
+  if (!pts || !(dist > 0)) return 1;
+  if (dist <= pts[0][0]) return pts[0][1];
+  for (let i = 1; i < pts.length; i++) {
+    const [d0, k0] = pts[i - 1], [d1, k1] = pts[i];
+    if (dist <= d1) return k0 + (k1 - k0) * ((dist - d0) / (d1 - d0));
+  }
+  return pts[pts.length - 1][1];
+}
+
+/** El escudo de quien reapareció se pierde al atacar. */
+function dropShield(room, player) {
+  if ((player.shieldUntil || 0) <= Date.now()) return;
+  player.shieldUntil = 0;
+  broadcast(room, { type: 'room_state', room: serializeRoom(room) });
+}
+
+/** Si la víctima tiene escudo avisa al atacante y devuelve true. */
+function shielded(player, victim) {
+  if ((victim.shieldUntil || 0) <= Date.now()) return false;
+  send(player.ws, { type: 'shielded', victimId: victim.id, victimName: victim.name });
+  return true;
+}
+
 function applyPvpDamage(room, player, victim, dmg, zone, extra = {}) {
   victim.hp = Math.max(0, victim.hp - dmg);
   broadcast(room, {
@@ -345,6 +437,10 @@ function applyPvpDamage(room, player, victim, dmg, zone, extra = {}) {
   victim.alive = false;
   victim.deaths++;
   player.kills++;
+  player.setKills++;
+  const bounty = room.mode === 'ffa' && victim.id === room.leaderId;
+  if (room.mode === 'ffa') player.score += bounty ? 2 : 1;
+  updateLeader(room);
   if (room.mode === 'teams' && player.team) {
     room.teamScores[player.team] = (room.teamScores[player.team] || 0) + 1;
   }
@@ -359,7 +455,7 @@ function applyPvpDamage(room, player, victim, dmg, zone, extra = {}) {
   if (room.mode === 'teams') {
     if (room.teamScores.red >= room.scoreLimit) winner = 'Equipo Rojo';
     else if (room.teamScores.blue >= room.scoreLimit) winner = 'Equipo Azul';
-  } else if (!MODES[room.mode].rounds && !MODES[room.mode].infection && player.kills >= room.scoreLimit) {
+  } else if (room.mode === 'ffa' && player.score >= room.scoreLimit) {
     winner = player.name;
   }
 
@@ -375,6 +471,7 @@ function applyPvpDamage(room, player, victim, dmg, zone, extra = {}) {
     grenade: extra.grenade || null,
     killcam: extra.killcam || null,
     infected: infectedNow,
+    bounty,
     room: serialized,
   });
   if (winner) {
@@ -397,11 +494,16 @@ function applyPvpDamage(room, player, victim, dmg, zone, extra = {}) {
     checkRoundEnd(room); // en eliminación y duelo no se reaparece hasta la próxima ronda
     return;
   }
+  if (MODES[room.mode].setGoal && player.setKills >= MODES[room.mode].setGoal) {
+    finishRound(room, player);
+    return;
+  }
   victim.respawnTimer = setTimeout(() => {
     victim.respawnTimer = null;
     if (!rooms.has(room.id) || room.status !== 'playing') return;
     victim.hp = 100;
     victim.alive = true;
+    if (MODES[room.mode].shield) victim.shieldUntil = Date.now() + SHIELD_MS;
     broadcast(room, { type: 'respawned', playerId: victim.id, room: serializeRoom(room) });
   }, 4000);
 }
@@ -410,10 +512,117 @@ function clearRoomTimers(room) {
   if (room.timer) { clearTimeout(room.timer); room.timer = null; }
   if (room.roundTimer) { clearTimeout(room.roundTimer); room.roundTimer = null; }
   if (room.duelTimer) { clearTimeout(room.duelTimer); room.duelTimer = null; }
+  if (room.scanTimer) { clearTimeout(room.scanTimer); room.scanTimer = null; }
+  room.scanPhase = false;
   room.endsAt = null;
   room.botStartAt = null;
   room.duelPhase = null;
   if (room.bots) room.bots.clear();
+}
+
+/** Arranca la pelea cuando fijaron todos los que están jugando y siguen conectados. */
+function checkScans(room) {
+  if (!room.scanPhase || room.status !== 'playing') return;
+  const list = Array.from(room.players.values()).filter((p) => p.playing && p.connected !== false);
+  if (list.length >= 2 && list.every((p) => p.scanned)) startFight(room);
+}
+
+/** Todos fijaron a sus rivales (o se acabó el tiempo) y empiezan a valer los tiros. */
+function startFight(room) {
+  if (room.scanTimer) { clearTimeout(room.scanTimer); room.scanTimer = null; }
+  if (!room.scanPhase || room.status !== 'playing' || !rooms.has(room.id)) return;
+  room.scanPhase = false;
+  broadcast(room, { type: 'fight_start', room: serializeRoom(room) });
+}
+
+// ---------------------------------------------- Duelo del Oeste
+const duelists = (room) => Array.from(room.players.values()).filter((p) => p.alive && p.connected !== false);
+
+function duelTimer(room, fn, ms) {
+  if (room.duelTimer) clearTimeout(room.duelTimer);
+  room.duelTimer = setTimeout(() => {
+    room.duelTimer = null;
+    if (rooms.has(room.id) && room.status === 'playing' && !room.roundOver) fn(room);
+  }, ms);
+}
+
+/** Los dos con el arma baja: espera un tiempo al azar y da la señal. */
+function tryDuelWait(room) {
+  if (room.duelPhase !== 'holster' || room.roundOver) return;
+  const alive = duelists(room);
+  if (alive.length < 2 || !alive.every((p) => p.duelReady)) return;
+  const hold = room.duelHoldUntil - Date.now();
+  if (hold > 0) { duelTimer(room, tryDuelWait, hold); return; }
+  room.duelPhase = 'wait';
+  broadcast(room, { type: 'duel_wait', room: serializeRoom(room) });
+  duelTimer(room, () => {
+    if (room.duelPhase !== 'wait') return;
+    room.duelPhase = 'draw';
+    room.drawAt = Date.now();
+    room.duelShots = new Map();
+    broadcast(room, { type: 'duel_draw', round: room.round, room: serializeRoom(room) });
+    duelTimer(room, () => repeatDuel(room, 'time'), DUEL_DRAW_LIMIT_MS);
+  }, 2000 + Math.random() * 2500);
+}
+
+/**
+ * ¿Un aviso de "se movió antes" vale como falta? El celular deja de mandarlos cuando recibe la señal,
+ * así que si llega uno con la señal recién dada es que se movió antes de verla.
+ */
+const duelEarly = (room) => room.duelPhase === 'wait' || (room.duelPhase === 'draw' && !room.duelShots.size);
+
+/** Levantó el celular o disparó antes de la señal. */
+function duelFoul(room, player) {
+  if (room.duelTimer) { clearTimeout(room.duelTimer); room.duelTimer = null; }
+  room.duelPhase = 'holster';
+  room.duelHoldUntil = Date.now() + DUEL_HOLD_MS;
+  player.fouls++;
+  const lost = player.fouls >= DUEL_FOULS_TO_LOSE;
+  if (lost) player.alive = false;
+  broadcast(room, { type: 'duel_foul', playerId: player.id, name: player.name, lost, room: serializeRoom(room) });
+  if (lost) checkRoundEnd(room);
+  else tryDuelWait(room); // si los dos siguen con el arma baja, vuelve a esperar después de la pausa
+}
+
+/** Nadie acertó: se repite la misma ronda. */
+function repeatDuel(room, reason) {
+  if (room.duelTimer) { clearTimeout(room.duelTimer); room.duelTimer = null; }
+  room.duelPhase = 'holster';
+  room.duelHoldUntil = Date.now() + DUEL_HOLD_MS;
+  room.duelShots = new Map();
+  for (const p of room.players.values()) p.duelReady = false;
+  broadcast(room, { type: 'duel_repeat', reason, room: serializeRoom(room) });
+}
+
+/** Tiempo de reacción medido en el celular, acotado por lo que vio el servidor. */
+function duelReaction(room, t) {
+  const seen = Date.now() - room.drawAt;
+  const ms = Number.isFinite(t) ? t : seen;
+  return Math.round(Math.max(DUEL_MIN_REACTION_MS, seen - DUEL_MAX_LAG_MS, Math.min(seen, ms)));
+}
+
+/** Cada uno tiene una bala. Con el primer acierto se espera un momento al tiro del otro. */
+function duelShot(room, player, shot) {
+  if (room.duelPhase !== 'draw' || room.roundOver || room.duelShots.has(player.id)) return;
+  room.duelShots.set(player.id, shot);
+  const allShot = duelists(room).every((p) => room.duelShots.has(p.id));
+  const anyHit = Array.from(room.duelShots.values()).some((s) => s.hit);
+  if (allShot) anyHit ? resolveDuel(room) : repeatDuel(room, 'miss');
+  else if (shot.hit) duelTimer(room, resolveDuel, DUEL_WINDOW_MS);
+}
+
+function resolveDuel(room) {
+  if (room.duelTimer) { clearTimeout(room.duelTimer); room.duelTimer = null; }
+  const hits = Array.from(room.duelShots, ([id, s]) => ({ id, ...s })).filter((s) => s.hit).sort((a, b) => a.t - b.t);
+  const winner = room.players.get(hits[0]?.id);
+  const victim = winner && Array.from(room.players.values()).find((p) => p.id !== winner.id && p.alive);
+  if (!winner || !victim) return;
+  broadcast(room, {
+    type: 'duel_result',
+    winnerId: winner.id,
+    shots: Array.from(room.duelShots, ([id, s]) => ({ id, t: s.t, hit: s.hit })),
+  });
+  applyPvpDamage(room, winner, victim, 100, hits[0].zone, { killcam: hits[0].killcam });
 }
 
 function ranking(room) {
@@ -543,6 +752,12 @@ function newPlayer(ws, id, msg, team) {
     team,
     role: null,
     duelReady: false,
+    scanned: false,
+    playing: false,
+    shieldUntil: 0,
+    setKills: 0,
+    fouls: 0,
+    rematch: false,
     shirtColor: sanitizeColor(msg.shirtColor),
     hp: 100,
     alive: true,
@@ -576,6 +791,7 @@ function removePlayerFromRoom(ws, immediate = false) {
 
   // Período de gracia de 60s por si el jugador fue a WhatsApp a compartir el link
   player.connected = false;
+  checkScans(room);
   if (player.disconnectTimer) clearTimeout(player.disconnectTimer);
   player.disconnectTimer = setTimeout(() => {
     const currentRoom = rooms.get(roomId);
@@ -588,7 +804,11 @@ function removePlayerFromRoom(ws, immediate = false) {
   broadcast(room, { type: 'room_state', room: serializeRoom(room) });
 }
 
-function pickVictim(room, attacker, detectedColor) {
+/**
+ * A quién le pegó. Con los rivales fijados el celular dice quién es (`victimId`): si esa persona no
+ * puede recibir el tiro no lo recibe nadie. Sin eso se adivina por el color de remera.
+ */
+function pickVictim(room, attacker, detectedColor, victimId = null) {
   const candidates = [];
   for (const p of room.players.values()) {
     if (p.id === attacker.id || !p.alive) continue;
@@ -597,6 +817,7 @@ function pickVictim(room, attacker, detectedColor) {
     candidates.push(p);
   }
   if (!candidates.length) return null;
+  if (victimId) return candidates.find((p) => p.id === victimId) || null;
 
   if (room.mode === '1v1' || room.mode === 'duel') return candidates[0];
 
@@ -609,6 +830,85 @@ function pickVictim(room, attacker, detectedColor) {
     }
   }
   return candidates[0];
+}
+
+/** Arranca la partida (primera vez o revancha). */
+function startMatch(room) {
+  room.status = 'playing';
+  room.round = MODES[room.mode].rounds || MODES[room.mode].setGoal ? 1 : 0;
+  room.roundOver = false;
+  room.teamScores = { red: 0, blue: 0 };
+  clearRoomTimers(room);
+  room.totalKills = 0;
+  room.remaining = room.mode === 'horde' ? room.hordeSize : null;
+  room.bossMarks = room.mode === 'horde'
+    ? (room.hordeSize >= 100 ? [0.5, 0.9] : [0.6]).map((f) => Math.round(room.hordeSize * f))
+    : [];
+  for (const p of room.players.values()) {
+    if (p.respawnTimer) { clearTimeout(p.respawnTimer); p.respawnTimer = null; }
+    p.hp = 100;
+    p.alive = true;
+    p.kills = 0;
+    p.deaths = 0;
+    p.score = 0;
+    p.down = false;
+    p.wins = 0;
+    p.streak = 0;
+    p.lastKillAt = 0;
+    p.role = null;
+    p.duelReady = false;
+    p.scanned = false;
+    p.playing = true;
+    p.shieldUntil = 0;
+    p.setKills = 0;
+    p.fouls = 0;
+    p.rematch = false;
+  }
+  room.leaderId = null;
+  room.duelShots = new Map();
+  room.duelHoldUntil = 0;
+  room.scan = !!MODES[room.mode].scan && (room.mode !== 'ffa' || room.players.size <= FFA_SCAN_MAX_PLAYERS);
+  if (room.scan) {
+    room.scanPhase = true;
+    room.scanTimer = setTimeout(() => startFight(room), SCAN_LIMIT_MS + SCAN_EXTRA_MS * (room.players.size - 2));
+  }
+  if (MODES[room.mode].duel) {
+    room.duelPhase = 'holster';
+  }
+  if (room.mode === 'infection') {
+    const list = Array.from(room.players.values());
+    const zIdx = Math.floor(Math.random() * list.length);
+    list.forEach((p, i) => {
+      p.role = i === zIdx ? 'zombie' : 'human';
+      p.hp = i === zIdx ? 200 : 100;
+    });
+    room.endsAt = Date.now() + 90000;
+    room.timer = setTimeout(() => finishInfection(room, 'humans'), 90000);
+  }
+  if (MODES[room.mode].kind === 'bots') {
+    room.nextBotId = 1;
+    room.botsSpawned = 0;
+    room.botNextSpawnAt = 0;
+    room.raceBossDone = false;
+    room.botStartAt = Date.now() + BOT_COUNTDOWN_MS;
+  }
+  if (room.mode === 'race') {
+    room.endsAt = Date.now() + room.duration * 1000 + BOT_COUNTDOWN_MS;
+    room.timer = setTimeout(() => finishBots(room, 'time'), room.duration * 1000 + BOT_COUNTDOWN_MS);
+  }
+  const serialized = serializeRoom(room);
+  broadcast(room, { type: 'game_started', room: serialized });
+  broadcast(room, { type: 'room_state', room: serialized });
+}
+
+/** Revancha: arranca sola cuando la aceptaron todos los que siguen conectados. */
+function checkRematch(room) {
+  if (room.status !== 'finished') return false;
+  const list = Array.from(room.players.values()).filter((p) => p.connected !== false);
+  if (list.length < MODES[room.mode].minPlayers || !list.every((p) => p.rematch)) return false;
+  if (room.mode === 'teams' && !['red', 'blue'].every((t) => list.some((p) => p.team === t))) return false;
+  startMatch(room);
+  return true;
 }
 
 function handleMessage(ws, raw) {
@@ -655,6 +955,11 @@ function handleMessage(ws, raw) {
       endsAt: null,
       timer: null,
       players: new Map(),
+      scan: false,
+      leaderId: null,
+      drawAt: 0,
+      duelShots: new Map(),
+      duelHoldUntil: 0,
     };
     const player = newPlayer(ws, playerId, msg, mode === 'teams' ? 'red' : null);
     room.players.set(playerId, player);
@@ -774,57 +1079,7 @@ function handleMessage(ws, raw) {
         return;
       }
     }
-    room.status = 'playing';
-    room.round = MODES[room.mode].rounds ? 1 : 0;
-    room.roundOver = false;
-    room.teamScores = { red: 0, blue: 0 };
-    clearRoomTimers(room);
-    room.totalKills = 0;
-    room.remaining = room.mode === 'horde' ? room.hordeSize : null;
-    room.bossMarks = room.mode === 'horde'
-      ? (room.hordeSize >= 100 ? [0.5, 0.9] : [0.6]).map((f) => Math.round(room.hordeSize * f))
-      : [];
-    for (const p of room.players.values()) {
-      if (p.respawnTimer) { clearTimeout(p.respawnTimer); p.respawnTimer = null; }
-      p.hp = 100;
-      p.alive = true;
-      p.kills = 0;
-      p.deaths = 0;
-      p.score = 0;
-      p.down = false;
-      p.wins = 0;
-      p.streak = 0;
-      p.lastKillAt = 0;
-      p.role = null;
-      p.duelReady = false;
-    }
-    if (MODES[room.mode].duel) {
-      room.duelPhase = 'holster';
-    }
-    if (room.mode === 'infection') {
-      const list = Array.from(room.players.values());
-      const zIdx = Math.floor(Math.random() * list.length);
-      list.forEach((p, i) => {
-        p.role = i === zIdx ? 'zombie' : 'human';
-        p.hp = i === zIdx ? 200 : 100;
-      });
-      room.endsAt = Date.now() + 90000;
-      room.timer = setTimeout(() => finishInfection(room, 'humans'), 90000);
-    }
-    if (MODES[room.mode].kind === 'bots') {
-      room.nextBotId = 1;
-      room.botsSpawned = 0;
-      room.botNextSpawnAt = 0;
-      room.raceBossDone = false;
-      room.botStartAt = Date.now() + BOT_COUNTDOWN_MS;
-    }
-    if (room.mode === 'race') {
-      room.endsAt = Date.now() + room.duration * 1000 + BOT_COUNTDOWN_MS;
-      room.timer = setTimeout(() => finishBots(room, 'time'), room.duration * 1000 + BOT_COUNTDOWN_MS);
-    }
-    const serialized = serializeRoom(room);
-    broadcast(room, { type: 'game_started', room: serialized });
-    broadcast(room, { type: 'room_state', room: serialized });
+    startMatch(room);
     return;
   }
 
@@ -843,10 +1098,22 @@ function handleMessage(ws, raw) {
       p.score = 0;
       p.wins = 0;
       p.down = false;
+      p.playing = false;
+      p.shieldUntil = 0;
+      p.setKills = 0;
+      p.rematch = false;
     }
+    room.leaderId = null;
     room.round = 0;
     room.roundOver = false;
     broadcast(room, { type: 'room_state', room: serializeRoom(room) });
+    return;
+  }
+
+  if (msg.type === 'rematch') {
+    if (room.status !== 'finished') return;
+    player.rematch = msg.on !== false;
+    if (!checkRematch(room)) broadcast(room, { type: 'room_state', room: serializeRoom(room) });
     return;
   }
 
@@ -920,18 +1187,35 @@ function handleMessage(ws, raw) {
 
   if (msg.type === 'hit') {
     if (MODES[room.mode].kind !== 'pvp') return;
-    if (room.status !== 'playing' || !player.alive) return;
-    if (MODES[room.mode].duel && room.duelPhase !== 'draw') return;
+    if (room.status !== 'playing' || room.scanPhase || room.roundOver || !player.alive) return;
     const zone = msg.zone === 'head' ? 'head' : 'body';
-    const wId = sanitizeWeapon(msg.weaponId || player.weaponId);
-    const victim = pickVictim(room, player, msg.detectedColor);
-    if (!victim) return;
     const killcam = typeof msg.killcam === 'string' && msg.killcam.startsWith('data:image/jpeg') && msg.killcam.length < 32000
       ? msg.killcam : null;
+    if (MODES[room.mode].duel) {
+      duelShot(room, player, { hit: true, t: duelReaction(room, msg.t), zone, killcam });
+      return;
+    }
+    dropShield(room, player);
+    const wId = sanitizeWeapon(msg.weaponId || player.weaponId);
+    const victim = pickVictim(room, player, msg.detectedColor, msg.victimId);
+    if (!victim || shielded(player, victim)) return;
     let dmg = WEAPON_DAMAGE[wId][zone];
-    if (MODES[room.mode].duel) dmg = 100;
-    else if (room.mode === 'infection' && player.role === 'zombie') dmg = zone === 'head' ? 100 : 50;
+    if (MODES[room.mode].falloff) dmg = Math.max(1, Math.round(dmg * falloff(wId, Number(msg.dist))));
+    if (room.mode === 'infection' && player.role === 'zombie') dmg = zone === 'head' ? 100 : 50;
     applyPvpDamage(room, player, victim, dmg, zone, { killcam });
+    return;
+  }
+
+  if (msg.type === 'shield_off') {
+    dropShield(room, player);
+    return;
+  }
+
+  if (msg.type === 'scan_done') {
+    if (!room.scanPhase || room.status !== 'playing') return;
+    player.scanned = true;
+    checkScans(room);
+    if (room.scanPhase) broadcast(room, { type: 'room_state', room: serializeRoom(room) });
     return;
   }
 
@@ -950,35 +1234,33 @@ function handleMessage(ws, raw) {
     const ready = !!msg.ready;
     if (player.duelReady === ready) return;
     player.duelReady = ready;
-    if (room.duelPhase === 'wait' && !ready) {
-      if (room.duelTimer) { clearTimeout(room.duelTimer); room.duelTimer = null; }
-      room.duelPhase = 'holster';
-      broadcast(room, { type: 'room_state', room: serializeRoom(room) });
-      return;
-    }
-    const alive = Array.from(room.players.values()).filter((p) => p.alive && p.connected !== false);
-    if (room.duelPhase === 'holster' && alive.length >= 2 && alive.every((p) => p.duelReady)) {
-      room.duelPhase = 'wait';
-      broadcast(room, { type: 'duel_wait', room: serializeRoom(room) });
-      const delay = 2000 + Math.random() * 2500;
-      room.duelTimer = setTimeout(() => {
-        room.duelTimer = null;
-        if (!rooms.has(room.id) || room.status !== 'playing' || room.duelPhase !== 'wait') return;
-        room.duelPhase = 'draw';
-        broadcast(room, { type: 'duel_draw', round: room.round, room: serializeRoom(room) });
-      }, delay);
-      return;
-    }
-    broadcast(room, { type: 'room_state', room: serializeRoom(room) });
+    if (!ready && duelEarly(room)) { duelFoul(room, player); return; }
+    tryDuelWait(room);
+    if (room.duelPhase === 'holster') broadcast(room, { type: 'room_state', room: serializeRoom(room) });
+    return;
+  }
+
+  // Disparó antes de la señal
+  if (msg.type === 'duel_early') {
+    if (!MODES[room.mode].duel || room.status !== 'playing' || !player.alive || room.roundOver) return;
+    if (duelEarly(room)) duelFoul(room, player);
+    return;
+  }
+
+  if (msg.type === 'duel_miss') {
+    if (!MODES[room.mode].duel || room.status !== 'playing' || !player.alive) return;
+    duelShot(room, player, { hit: false, t: duelReaction(room, msg.t) });
     return;
   }
 
   if (msg.type === 'grenade') {
-    if (MODES[room.mode].kind !== 'pvp' || room.status !== 'playing' || !player.alive) return;
+    if (MODES[room.mode].kind !== 'pvp' || MODES[room.mode].duel || room.status !== 'playing') return;
+    if (room.scanPhase || room.roundOver || !player.alive) return;
     const effect = GRENADE_EFFECTS[msg.kind];
     if (!effect) return;
-    const victim = pickVictim(room, player, msg.detectedColor);
-    if (!victim) return;
+    dropShield(room, player);
+    const victim = pickVictim(room, player, msg.detectedColor, msg.victimId);
+    if (!victim || shielded(player, victim)) return;
     if (effect.status) {
       broadcast(room, { type: 'status', kind: effect.status, ms: effect.ms, victimId: victim.id, attackerId: player.id, attackerName: player.name });
     }

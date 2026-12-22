@@ -1,3 +1,5 @@
+import { RivalLock } from './target.js';
+
 const VISION_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs';
 const WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm';
 const MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
@@ -6,6 +8,7 @@ const MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/pose_landmark
  * Detector de personas con MediaPipe Pose:
  * - Distingue tiro a la cabeza y al cuerpo.
  * - Usa máscara de segmentación + visibilidad de landmarks para detectar cobertura real detrás de cajas/paredes.
+ * - En 1 vs 1, duelo y todos contra todos solo cuentan los rivales fijados (`rival`, ver target.js): los demás no reciben tiros.
  * - Estima la distancia del rival para trazadores 3D exactos, dibuja barra de vida sobre la cabeza y captura Killcam.
  */
 export class PoseDetector {
@@ -17,9 +20,9 @@ export class PoseDetector {
     this.poses = [];
     this.lastRun = 0;
 
-    this.maskData = null;
-    this.maskW = 0;
-    this.maskH = 0;
+    this.rival = new RivalLock();
+    this.onScan = null;    // aviso del escaneo de un rival: { type: 'locked' | 'lost', id, alike? }
+    this.maskCenter = [];  // por persona: cuánto de ella hay justo en la mira (0..1)
 
     this.sampleCanvas = document.createElement('canvas');
     this.sampleCanvas.width = 12;
@@ -75,20 +78,9 @@ export class PoseDetector {
     try {
       res = this.landmarker.detectForVideo(videoEl, nowMs);
       this.poses = res?.landmarks || [];
-      const masks = res?.segmentationMasks;
-      if (masks && masks.length) {
-        const m0 = masks[0];
-        const arr = m0.getAsFloat32Array();
-        if (!this.maskData || this.maskData.length !== arr.length) {
-          this.maskData = new Float32Array(arr.length);
-        }
-        this.maskData.set(arr);
-        this.maskW = m0.width;
-        this.maskH = m0.height;
-      } else {
-        this.maskW = 0;
-        this.maskH = 0;
-      }
+      this._readMasks(videoEl, res?.segmentationMasks || []);
+      const ev = this.rival.update(videoEl, this.poses, this._aimed(videoEl), nowMs);
+      if (ev) this.onScan?.(ev);
     } catch {
       // ignorar frame puntual si el video cambia de tamaño
     } finally {
@@ -98,6 +90,31 @@ export class PoseDetector {
         }
       }
     }
+  }
+
+  /** Vuelve a detectar si lo último que se vio es viejo: al apuntar rápido, el tiro usa lo que hay ahora en la mira. */
+  refresh(videoEl, maxAgeMs = 40) {
+    const now = performance.now();
+    if (now - this.lastRun <= maxAgeMs) return;
+    this.lastRun = 0;
+    this.update(videoEl, now);
+  }
+
+  /**
+   * Distancia real aproximada en metros: por el alto del torso (unos 0,5 m) y el ancho de hombros (0,38 m),
+   * lo que se vea más grande (de perfil se achican los hombros y al inclinarse, el torso).
+   * Usa los píxeles del video, así da lo mismo con el celular parado o acostado.
+   */
+  metres(videoEl, lm) {
+    const vw = videoEl.videoWidth, vh = videoEl.videoHeight;
+    const ls = lm[11], rs = lm[12], lh = lm[23], rh = lm[24];
+    if (!vw || !ls || !rs) return 0;
+    const focal = Math.max(vw, vh) * 0.785; // cámara trasera común: unos 65° en el lado largo
+    let size = Math.hypot((ls.x - rs.x) * vw, (ls.y - rs.y) * vh) / 0.38;
+    if (lh && rh) {
+      size = Math.max(size, Math.hypot((ls.x + rs.x - lh.x - rh.x) * vw, (ls.y + rs.y - lh.y - rh.y) * vh) / 2 / 0.5);
+    }
+    return size > 0 ? Math.min(30, focal / size) : 0;
   }
 
   _coverMetrics(videoEl) {
@@ -122,16 +139,38 @@ export class PoseDetector {
     };
   }
 
-  /** Valor de la máscara de persona (0..1) en una coordenada normalizada de pantalla (sx, sy). */
-  sampleMaskAtScreen(videoEl, sx, sy) {
-    if (!this.maskData || !this.maskW || !this.maskH) return 1.0;
+  /** Lee la máscara de cada persona en el centro de la pantalla. Solo baja de la GPU las que tocan la mira. */
+  _readMasks(videoEl, masks) {
     const m = this._coverMetrics(videoEl);
-    const vx = (sx * m.cw + m.offX) / m.dispW;
-    const vy = (sy * m.ch + m.offY) / m.dispH;
-    if (vx < 0 || vx >= 1 || vy < 0 || vy >= 1) return 0;
-    const px = Math.min(this.maskW - 1, Math.max(0, Math.floor(vx * this.maskW)));
-    const py = Math.min(this.maskH - 1, Math.max(0, Math.floor(vy * this.maskH)));
-    return this.maskData[py * this.maskW + px];
+    const vx = (0.5 * m.cw + m.offX) / m.dispW;
+    const vy = (0.5 * m.ch + m.offY) / m.dispH;
+    this.maskCenter = this.poses.map((lm, i) => {
+      const mask = masks[i];
+      if (!mask || !this._zoneAt(lm, m)) return 1;
+      const px = Math.min(mask.width - 1, Math.max(0, Math.floor(vx * mask.width)));
+      const py = Math.min(mask.height - 1, Math.max(0, Math.floor(vy * mask.height)));
+      return mask.getAsFloat32Array()[py * mask.width + px];
+    });
+  }
+
+  /** Personas a las que se les puede pegar: todas, o solo los rivales fijados. */
+  _targets() {
+    if (!this.rival.required) return this.poses;
+    return this.poses.filter((_, i) => this.rival.who[i]);
+  }
+
+  /** Id del jugador que es esa persona (null si no se fijó a nadie o no juega). */
+  _idOf(lm) { return this.rival.who[this.poses.indexOf(lm)] ?? null; }
+
+  /** Persona que está en la mira (índice en `poses`, -1 si no hay). La más cercana si hay varias. */
+  _aimed(videoEl) {
+    const m = this._coverMetrics(videoEl);
+    let best = -1, bestDist = Infinity;
+    this.poses.forEach((lm, i) => {
+      const z = this._zoneAt(lm, m);
+      if (z && this.maskCenter[i] >= 0.42 && z.dist < bestDist) { best = i; bestDist = z.dist; }
+    });
+    return best;
   }
 
   sampleShirtColor(videoEl, lm) {
@@ -166,73 +205,97 @@ export class PoseDetector {
     return null;
   }
 
-  /** Comprueba si la mira central (0.5, 0.5) apunta a la cabeza/cuerpo, o si el rival está cubierto. */
+  /** Zona del cuerpo que está en la mira central: { zone, dist, visible, headScreen? }, { near } si pasa cerca, o null. */
+  _zoneAt(lm, m, withNear = false) {
+    const nose = lm[0];
+    const ls = lm[11], rs = lm[12];
+    const lh = lm[23], rh = lm[24];
+    const lk = lm[25], rk = lm[26];
+    if (!ls || !rs) return null;
+    let near = false;
+
+    const sL = this._toScreen(ls, m);
+    const sR = this._toScreen(rs, m);
+    const shoulderDist = Math.hypot(sL.x - sR.x, sL.y - sR.y);
+    const dist = Math.min(18, Math.max(1.2, 0.45 / Math.max(shoulderDist, 0.05)));
+
+    if (nose) {
+      const sN = this._toScreen(nose, m);
+      const headR = Math.max(0.05, shoulderDist * 0.45);
+      const dHead = Math.hypot(0.5 - sN.x, 0.5 - sN.y);
+      if (dHead <= headR) {
+        return { zone: 'head', dist, visible: typeof nose.visibility !== 'number' || nose.visibility >= 0.45, headScreen: sN };
+      }
+      if (dHead <= headR * 2.4) near = true;
+    }
+
+    const pts = [sL, sR];
+    if (lh) pts.push(this._toScreen(lh, m));
+    if (rh) pts.push(this._toScreen(rh, m));
+    if (lk) pts.push(this._toScreen(lk, m));
+    if (rk) pts.push(this._toScreen(rk, m));
+
+    let minX = 1, maxX = 0, minY = 1, maxY = 0;
+    for (const p of pts) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    const padX = Math.max(0.04, (maxX - minX) * 0.25);
+    const padY = Math.max(0.04, (maxY - minY) * 0.12);
+    if (0.5 >= minX - padX && 0.5 <= maxX + padX && 0.5 >= minY - padY && 0.5 <= maxY + padY) {
+      return { zone: 'body', dist, visible: ((ls.visibility ?? 1) + (rs.visibility ?? 1)) * 0.5 >= 0.45 };
+    }
+    if (0.5 >= minX - padX * 2.8 && 0.5 <= maxX + padX * 2.8 && 0.5 >= minY - padY * 2.2 && 0.5 <= maxY + padY * 2.2) {
+      near = true;
+    }
+    return withNear && near ? { near: true } : null;
+  }
+
+  /**
+   * Comprueba si la mira central (0.5, 0.5) apunta a la cabeza/cuerpo, o si el rival está cubierto.
+   * Con rivales fijados, `id` dice a cuál y `bystander` que en la mira hay otra persona, que no recibe el tiro.
+   */
   checkCrosshair(videoEl) {
     if (!this.poses.length || !videoEl || videoEl.readyState < 2) return { hit: false, near: false };
     const m = this._coverMetrics(videoEl);
-    const maskCenter = this.sampleMaskAtScreen(videoEl, 0.5, 0.5);
-    let anyNear = false;
+    const targets = this._targets();
+    let blocked = null, near = false, best = null;
 
-    for (const lm of this.poses) {
-      const nose = lm[0];
-      const ls = lm[11], rs = lm[12];
-      const lh = lm[23], rh = lm[24];
-      const lk = lm[25], rk = lm[26];
-      if (!ls || !rs) continue;
-
-      const sL = this._toScreen(ls, m);
-      const sR = this._toScreen(rs, m);
-      const shoulderDist = Math.hypot(sL.x - sR.x, sL.y - sR.y);
-      const dist = Math.min(18, Math.max(1.2, 0.45 / Math.max(shoulderDist, 0.05)));
-
-      if (nose) {
-        const sN = this._toScreen(nose, m);
-        const headR = Math.max(0.05, shoulderDist * 0.45);
-        const dHead = Math.hypot(0.5 - sN.x, 0.5 - sN.y);
-        if (dHead <= headR) {
-          const visOk = typeof nose.visibility !== 'number' || nose.visibility >= 0.45;
-          if (!visOk || maskCenter < 0.42) {
-            return { hit: false, blocked: true, zone: 'head', dist };
-          }
-          return { hit: true, zone: 'head', color: this.sampleShirtColor(videoEl, lm), dist, headScreen: sN };
-        }
-        if (dHead <= headR * 2.4) anyNear = true;
+    for (const lm of targets) {
+      const z = this._zoneAt(lm, m, true);
+      if (!z) continue;
+      if (z.near) { near = true; continue; }
+      if (z.visible && (this.maskCenter[this.poses.indexOf(lm)] ?? 1) >= 0.42) {
+        // Sin rivales fijados vale el primero, como siempre; con varios fijados, el que está más cerca
+        if (!best || (this.rival.required && z.dist < best.z.dist)) best = { z, lm };
+        continue;
       }
-
-      const pts = [sL, sR];
-      if (lh) pts.push(this._toScreen(lh, m));
-      if (rh) pts.push(this._toScreen(rh, m));
-      if (lk) pts.push(this._toScreen(lk, m));
-      if (rk) pts.push(this._toScreen(rk, m));
-
-      let minX = 1, maxX = 0, minY = 1, maxY = 0;
-      for (const p of pts) {
-        if (p.x < minX) minX = p.x;
-        if (p.x > maxX) maxX = p.x;
-        if (p.y < minY) minY = p.y;
-        if (p.y > maxY) maxY = p.y;
-      }
-      const padX = Math.max(0.04, (maxX - minX) * 0.25);
-      const padY = Math.max(0.04, (maxY - minY) * 0.12);
-      if (0.5 >= minX - padX && 0.5 <= maxX + padX && 0.5 >= minY - padY && 0.5 <= maxY + padY) {
-        const avgVis = ((ls.visibility ?? 1) + (rs.visibility ?? 1)) * 0.5;
-        if (avgVis < 0.45 || maskCenter < 0.42) {
-          return { hit: false, blocked: true, zone: 'body', dist };
-        }
-        return { hit: true, zone: 'body', color: this.sampleShirtColor(videoEl, lm), dist };
-      }
-      if (0.5 >= minX - padX * 2.8 && 0.5 <= maxX + padX * 2.8 && 0.5 >= minY - padY * 2.2 && 0.5 <= maxY + padY * 2.2) {
-        anyNear = true;
+      blocked ??= { hit: false, blocked: true, zone: z.zone, dist: z.dist, id: this._idOf(lm) };
+    }
+    if (best) {
+      const { z, lm } = best;
+      return {
+        hit: true, zone: z.zone, id: this._idOf(lm), color: this.sampleShirtColor(videoEl, lm),
+        dist: z.dist, metres: this.metres(videoEl, lm), headScreen: z.headScreen,
+      };
+    }
+    if (this.rival.required) {
+      const other = this.poses[this._aimed(videoEl)];
+      if (other && !targets.includes(other)) {
+        return { hit: false, bystander: true, near: near || !!blocked, dist: this._zoneAt(other, m).dist };
       }
     }
-    return { hit: false, near: anyNear };
+    return blocked || { hit: false, near };
   }
 
-  /** Posición en pantalla (0..1) y distancia estimada de la primera persona visible (para trazadores entrantes). */
-  firstPersonScreen(videoEl) {
+  /** Posición en pantalla (0..1) y distancia estimada de un rival, o de la primera persona visible (para trazadores entrantes). */
+  firstPersonScreen(videoEl, id = null) {
     if (!this.poses.length || !videoEl || videoEl.readyState < 2) return null;
+    const lm = this.rival.required && id ? this.poses[this.rival.who.indexOf(id)] : this._targets()[0];
+    if (!lm) return null;
     const m = this._coverMetrics(videoEl);
-    const lm = this.poses[0];
     const ls = lm[11], rs = lm[12];
     if (!ls || !rs) return null;
     const sL = this._toScreen(ls, m);
@@ -286,7 +349,7 @@ export class PoseDetector {
   personAt(videoEl, x, y, pad = 0.1) {
     if (!this.poses.length || !videoEl || videoEl.readyState < 2) return null;
     const m = this._coverMetrics(videoEl);
-    for (const lm of this.poses) {
+    for (const lm of this._targets()) {
       const idx = [0, 11, 12, 23, 24, 25, 26];
       let minX = 1, maxX = 0, minY = 1, maxY = 0, n = 0;
       for (const i of idx) {
@@ -300,20 +363,23 @@ export class PoseDetector {
       }
       if (n < 3) continue;
       if (x >= minX - pad && x <= maxX + pad && y >= minY - pad && y <= maxY + pad * 1.6) {
-        return { color: this.sampleShirtColor(videoEl, lm) };
+        return { id: this._idOf(lm), color: this.sampleShirtColor(videoEl, lm) };
       }
     }
     return null;
   }
 
-  /** Dibuja marco táctico, indicador de cobertura y barra de vida sobre la cabeza del rival. */
-  drawOverlay(ctx, videoEl, w, h, rivalInfo = null, crossState = null) {
+  /**
+   * Dibuja marco táctico, indicador de cobertura y barra de vida sobre la cabeza de cada rival.
+   * `infoOf(id)` da los datos del jugador; con id null, el rival a mostrar cuando no se fijó a nadie.
+   */
+  drawOverlay(ctx, videoEl, w, h, infoOf = () => null, crossState = null, scanning = false) {
     ctx.clearRect(0, 0, w, h);
     if (!this.poses.length || !videoEl || videoEl.readyState < 2) return;
     const m = this._coverMetrics(videoEl);
 
-    const isHead = crossState?.hit && crossState.zone === 'head';
-    const isBlocked = !!crossState?.blocked;
+    const lock = this.rival;
+    const aimed = scanning ? this._aimed(videoEl) : -1;
 
     this.poses.forEach((lm, idx) => {
       const nose = lm[0], ls = lm[11], rs = lm[12], lh = lm[23], rh = lm[24];
@@ -333,9 +399,17 @@ export class PoseDetector {
       const x1 = (minX - 0.04) * w, x2 = (maxX + 0.04) * w;
       const y1 = (minY - 0.06) * h, y2 = (maxY + 0.04) * h;
       const c = 14;
+      const id = lock.required ? lock.who[idx] ?? null : null;
+      const info = id || (!lock.required && idx === 0) ? infoOf(id) : null; // a quién se le dibuja la vida
+      const other = lock.required && !id && idx !== aimed; // no juega: marco tenue
+      const inCross = !lock.required || (id && crossState?.id === id);
+      const isHead = inCross && crossState?.hit && crossState.zone === 'head';
+      const isBlocked = inCross && !!crossState?.blocked;
 
-      ctx.strokeStyle = isBlocked
-        ? 'rgba(180, 195, 210, 0.65)'
+      ctx.strokeStyle = other || info?.alive === false ? 'rgba(180, 195, 210, 0.35)'
+        : idx === aimed ? 'rgba(255, 210, 63, 0.9)'
+        : info?.shield ? 'rgba(90, 200, 255, 0.95)'
+        : isBlocked ? 'rgba(180, 195, 210, 0.65)'
         : isHead ? 'rgba(255, 64, 64, 0.9)' : 'rgba(255, 210, 63, 0.78)';
       ctx.lineWidth = isHead ? 2.5 : 2;
 
@@ -346,30 +420,41 @@ export class PoseDetector {
       ctx.moveTo(x2 - c, y2); ctx.lineTo(x2, y2); ctx.lineTo(x2, y2 - c);
       ctx.stroke();
 
-      // Barra de vida y nombre flotante sobre la cabeza del rival (en 1v1 / duelo / primer objetivo)
-      if (idx === 0 && rivalInfo) {
+      if (other) {
+        ctx.fillStyle = 'rgba(200, 214, 229, 0.7)';
+        ctx.font = 'bold 10px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        if (lock.rivals.size) ctx.fillText(lock.locked ? 'NO JUEGA' : 'SIN FIJAR', (x1 + x2) * 0.5, y1 - 6);
+        return;
+      }
+
+      // Barra de vida y nombre flotante sobre la cabeza de cada rival fijado (o del primer objetivo)
+      if (info) {
         const cx = (x1 + x2) * 0.5;
         const barW = Math.min(120, Math.max(72, (x2 - x1) * 0.7));
         const barH = 7;
         const bx = cx - barW / 2;
-        const by = Math.max(58, y1 - 22);
-        const ratio = Math.max(0, Math.min(1, (rivalInfo.hp ?? 100) / (rivalInfo.maxHp || 100)));
+        const by = Math.max(94, y1 - 22); // por debajo de la barra de vida propia
+        const ratio = Math.max(0, Math.min(1, (info.hp ?? 100) / (info.maxHp || 100)));
 
         ctx.fillStyle = 'rgba(8, 12, 18, 0.78)';
-        ctx.fillRect(bx - 2, by - 16, barW + 4, barH + 20);
-        ctx.fillStyle = rivalInfo.role === 'zombie' ? '#8cff40' : '#ffffff';
         ctx.font = 'bold 11px system-ui, sans-serif';
+        const m2 = lock.required ? this.metres(videoEl, lm) : 0;
+        const label = (info.role === 'zombie' ? '🧟 ' : info.crown ? '👑 ' : '') + (info.name || 'Rival')
+          + (info.alive === false ? ' · CAÍDO' : info.shield ? ' · ESCUDO' : m2 ? ` · ${Math.round(m2)} m` : '');
+        const labelW = Math.max(barW, ctx.measureText(label).width + 8);
+        ctx.fillRect(cx - labelW / 2 - 2, by - 16, labelW + 4, barH + 20);
+        ctx.fillStyle = info.role === 'zombie' ? '#8cff40' : info.crown ? '#ffd23f' : '#ffffff';
         ctx.textAlign = 'center';
-        const label = (rivalInfo.role === 'zombie' ? '🧟 ' : '') + (rivalInfo.name || 'Rival');
         ctx.fillText(label, cx, by - 5);
 
         ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
         ctx.fillRect(bx, by, barW, barH);
-        ctx.fillStyle = ratio > 0.5 ? '#36d26b' : ratio > 0.25 ? '#ffd23f' : '#ff3535';
+        ctx.fillStyle = info.shield ? '#5ac8ff' : ratio > 0.5 ? '#36d26b' : ratio > 0.25 ? '#ffd23f' : '#ff3535';
         ctx.fillRect(bx, by, barW * ratio, barH);
       }
 
-      if (idx === 0 && isBlocked) {
+      if (isBlocked && (id || idx === 0)) {
         ctx.fillStyle = 'rgba(10, 14, 20, 0.75)';
         ctx.fillRect(w / 2 - 48, h / 2 + 22, 96, 20);
         ctx.fillStyle = '#c8d6e5';

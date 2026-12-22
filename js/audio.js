@@ -85,6 +85,11 @@ export const sfx = {
   laserCharge() { tone({ freq: 300, to: 1200, dur: 0.5, gain: 0.07, type: 'sawtooth' }); },
   whizz() { noiseBurst({ dur: 0.25, freq: 4000, gain: 0.25, type: 'bandpass', q: 6 }); },
   hurt() { tone({ freq: 90, to: 40, dur: 0.25, gain: 0.9 }); noiseBurst({ dur: 0.1, freq: 600, gain: 0.5 }); },
+  /** Campana del duelo: golpe y varios armónicos que se apagan despacio. */
+  bell() {
+    noiseBurst({ dur: 0.05, freq: 5200, gain: 0.35, type: 'highpass' });
+    for (const [f, g, d] of [[523, 0.4, 1.8], [1046, 0.28, 1.4], [1412, 0.2, 1.0], [2093, 0.12, 0.7]]) tone({ freq: f, to: f * 0.995, dur: d, gain: g });
+  },
   wave() { tone({ freq: 440, to: 440, dur: 0.12, gain: 0.25, type: 'square' }); tone({ freq: 660, to: 660, dur: 0.2, gain: 0.25, type: 'square', delay: 0.14 }); },
   explosion() {
     noiseBurst({ dur: 1.2, freq: 900, gain: 1.2 });
