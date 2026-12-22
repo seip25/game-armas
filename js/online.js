@@ -50,6 +50,7 @@ export class OnlineClient {
       ws.addEventListener('message', (ev) => {
         let msg;
         try { msg = JSON.parse(ev.data); } catch { return; }
+        if (msg.room) msg.room.at = performance.now(); // para descontar los tiempos que vienen en ms
         if (msg.type === 'joined') {
           this.playerId = msg.playerId;
           this.room = msg.room;
@@ -62,6 +63,8 @@ export class OnlineClient {
           this.room = msg.room;
           this.cb.onStart?.(msg.room);
         } else if (msg.type === 'damaged') {
+          const hurt = this.room?.players.find((p) => p.id === msg.victimId);
+          if (hurt) hurt.hp = msg.hp; // barra de vida sobre el rival
           this.cb.onDamaged?.(msg);
         } else if (msg.type === 'killed') {
           this.room = msg.room;
@@ -88,6 +91,16 @@ export class OnlineClient {
         } else if (msg.type === 'fight_start') {
           this.room = msg.room;
           this.cb.onFightStart?.(msg);
+        } else if (msg.type === 'shielded') {
+          this.cb.onShielded?.(msg);
+        } else if (msg.type === 'duel_foul') {
+          this.room = msg.room;
+          this.cb.onDuelFoul?.(msg);
+        } else if (msg.type === 'duel_repeat') {
+          this.room = msg.room;
+          this.cb.onDuelRepeat?.(msg);
+        } else if (msg.type === 'duel_result') {
+          this.cb.onDuelResult?.(msg);
         } else if (msg.type === 'duel_wait') {
           this.room = msg.room;
           this.cb.onDuelWait?.(msg);
@@ -202,9 +215,9 @@ export class OnlineClient {
     this.send({ type: 'bot_hit', id, dmg, head, boom });
   }
 
-  /** Granada online contra personas: el color de remera ayuda a saber a quién le cayó. */
-  sendGrenade(kind, detectedColor) {
-    this.send({ type: 'grenade', kind, detectedColor });
+  /** Granada online contra personas: a quién le cayó (o el color de remera, si no se fijó a nadie). */
+  sendGrenade(kind, detectedColor, victimId = null) {
+    this.send({ type: 'grenade', kind, detectedColor, victimId });
   }
 
   /** Mensajes de WebRTC (transmisión para espectadores) reenviados por el servidor. */
@@ -232,21 +245,42 @@ export class OnlineClient {
     this.send({ type: 'start' });
   }
 
-  sendHit(zone, weaponId, detectedColor, killcam = null) {
-    this.send({ type: 'hit', zone, weaponId, detectedColor, killcam });
+  /** `extra`: { victimId, dist (metros), t (duelo: ms desde la señal) }. */
+  sendHit(zone, weaponId, detectedColor, killcam = null, extra = {}) {
+    this.send({ type: 'hit', zone, weaponId, detectedColor, killcam, ...extra });
+  }
+
+  /** Disparó: se terminó el escudo de reaparición. */
+  sendShieldOff() {
+    this.send({ type: 'shield_off' });
   }
 
   sendMiss() {
     this.send({ type: 'miss' });
   }
 
-  /** Ya fijó a su rival (1 vs 1). La pelea arranca cuando lo hicieron los dos. */
+  /** Ya fijó a sus rivales. La pelea arranca cuando lo hicieron todos. */
   sendScanDone() {
     this.send({ type: 'scan_done' });
   }
 
   sendDuelReady(ready) {
     this.send({ type: 'duel_ready', ready: !!ready });
+  }
+
+  /** Duelo: disparó antes de la señal. */
+  sendDuelEarly() {
+    this.send({ type: 'duel_early' });
+  }
+
+  /** Duelo: gastó la bala sin acertar. */
+  sendDuelMiss(t) {
+    this.send({ type: 'duel_miss', t });
+  }
+
+  /** Quiere revancha (o se arrepintió). Arranca cuando la aceptan todos. */
+  sendRematch(on) {
+    this.send({ type: 'rematch', on: !!on });
   }
 
   backToLobby() {

@@ -1,9 +1,10 @@
 /**
- * Fijar al rival (1 vs 1 y duelo): distingue al jugador de los que solo están parados mirando.
+ * Fijar a los rivales (1 vs 1, duelo y todos contra todos): distingue a cada jugador de los demás y de
+ * los que solo están parados mirando.
  *
- * Al empezar, cada jugador le apunta a su rival y lo escanea. Se guarda una "firma" con los colores de
- * la ropa de arriba y de abajo; durante la partida cada persona que ve la cámara se compara con esa
- * firma y solo cuenta la que coincide. No guarda fotos ni sale del celular.
+ * Al empezar, cada jugador le apunta a cada rival y lo escanea. Se guarda una "firma" con los colores de
+ * la ropa de arriba y de abajo; durante la partida cada persona que ve la cámara se compara con esas
+ * firmas y solo cuentan las que coinciden. No guarda fotos ni sale del celular.
  */
 
 const HUES = 12, GREYS = 4;
@@ -20,6 +21,7 @@ const TRACK_MS = 500;         // cuánto se recuerda a alguien que dejó de vers
 const SCAN_SAMPLES = 8;       // lecturas para fijar al rival (~0,7 s)
 const SCAN_SAME = 0.7;        // si una lectura no se parece a las anteriores, cambió la persona: se empieza de nuevo
 const SCAN_TIMEOUT_MS = 4000; // sin nadie en la mira
+const ALIKE = 0.88;           // dos rivales así de parecidos se pueden confundir: se avisa al fijar
 
 const visible = (p, min = 0.5) => !!p && (typeof p.visibility !== 'number' || p.visibility >= min);
 
@@ -82,30 +84,52 @@ export class RivalLock {
     this.canvas = document.createElement('canvas');
     this.canvas.width = this.canvas.height = SAMPLE;
     this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
+    this.rivals = new Map();
     this.reset();
   }
 
-  /** Olvida al rival. `required`: los tiros solo cuentan contra el rival fijado. */
-  reset(required = false) {
-    this.required = required;
-    this.anchor = null;   // firma del escaneo
-    this.live = null;     // la misma, acostumbrándose a la luz
-    this.index = -1;      // posición del rival en la lista de personas del cuadro actual
+  /**
+   * Define a quiénes hay que fijar (ids de jugadores). Sin ids no se distingue a nadie: vale cualquiera.
+   * A los que ya estaban fijados los conserva (revancha), salvo con `keep = false`.
+   */
+  reset(ids = [], keep = false) {
+    const old = this.rivals;
+    this.ids = [...ids];
+    // id → { anchor: firma del escaneo, live: la misma, acostumbrándose a la luz }
+    this.rivals = new Map();
+    if (keep) for (const id of ids) if (old.has(id)) this.rivals.set(id, old.get(id));
+    this.who = [];        // por persona del cuadro actual: id del rival o null
     this.tracks = [];
     this.scan = null;
   }
 
-  get locked() { return !!this.anchor; }
+  /** Los tiros solo cuentan contra rivales fijados. */
+  get required() { return this.ids.length > 0; }
+  /** Están todos fijados. */
+  get locked() { return this.required && !this.pending.length; }
+  get pending() { return this.ids.filter((id) => !this.rivals.has(id)); }
   get scanning() { return !!this.scan; }
   /** Avance del escaneo, 0..1. */
   get progress() { return this.scan ? this.scan.n / SCAN_SAMPLES : 0; }
+  has(id) { return this.rivals.has(id); }
 
-  startScan(nowMs) {
-    if (this.scan) return;
-    this.anchor = this.live = null;
-    this.index = -1;
-    this.scan = { sig: null, n: 0, seenAt: nowMs };
+  /** Saca a los que se fueron de la partida. */
+  keepOnly(ids) {
+    if (this.ids.every((id) => ids.includes(id))) return;
+    this.ids = this.ids.filter((id) => ids.includes(id));
+    for (const id of [...this.rivals.keys()]) if (!ids.includes(id)) this.rivals.delete(id);
+    if (this.scan && !ids.includes(this.scan.id)) this.scan = null;
+    this.who = this.who.map((id) => (ids.includes(id) ? id : null));
   }
+
+  startScan(id, nowMs) {
+    if (this.scan || !this.ids.includes(id)) return;
+    this.rivals.delete(id);
+    this.who = this.who.map((w) => (w === id ? null : w));
+    this.scan = { id, sig: null, n: 0, seenAt: nowMs };
+  }
+
+  cancelScan() { this.scan = null; }
 
   _histogram(video, cx, cy, w, h) {
     const vw = video.videoWidth, vh = video.videoHeight;
@@ -150,13 +174,13 @@ export class RivalLock {
 
   /**
    * Se llama una vez por detección. `aimed` es la persona que está en la mira (-1 si no hay).
-   * Devuelve 'locked' en el cuadro en que termina el escaneo, 'lost' si no encontró a nadie, o null.
+   * Al terminar un escaneo devuelve { type: 'locked', id, alike } (`alike`: otro rival ya fijado que viste
+   * muy parecido, o null) o { type: 'lost', id } si no encontró a nadie. Si no, null.
    */
   update(video, poses, aimed, nowMs) {
     if (!this.required) return null;
-    if (this.scan) return this._scan(video, poses[aimed], nowMs);
-    if (this.anchor) this._identify(video, poses, nowMs);
-    return null;
+    this._identify(video, poses, nowMs);
+    return this.scan ? this._scan(video, poses[aimed], nowMs) : null;
   }
 
   _scan(video, lm, nowMs) {
@@ -165,7 +189,7 @@ export class RivalLock {
     if (!sig) {
       if (nowMs - s.seenAt < SCAN_TIMEOUT_MS) return null;
       this.scan = null;
-      return 'lost';
+      return { type: 'lost', id: s.id };
     }
     s.seenAt = nowMs;
     if (s.sig && compareSignatures(s.sig, sig) < SCAN_SAME) { s.sig = null; s.n = 0; }
@@ -173,23 +197,30 @@ export class RivalLock {
     if (!s.sig) s.sig = copySignature(sig);
     else blend(s.sig, sig, 1 / s.n);
     if (s.n < SCAN_SAMPLES) return null;
-    this.anchor = s.sig;
-    this.live = copySignature(s.sig);
+    let alike = null, max = ALIKE;
+    for (const [id, r] of this.rivals) {
+      const k = compareSignatures(r.anchor, s.sig);
+      if (k >= max) { max = k; alike = id; }
+    }
+    this.rivals.set(s.id, { anchor: s.sig, live: copySignature(s.sig) });
     this.scan = null;
     this.tracks = [];
-    return 'locked';
+    return { type: 'locked', id: s.id, alike };
   }
 
   _identify(video, poses, nowMs) {
+    this.who = poses.map(() => null);
+    if (!this.rivals.size) return;
     const aspect = video.videoWidth / video.videoHeight;
     const free = this.tracks.filter(t => nowMs - t.at < TRACK_MS);
     const next = [];
-    let best = null;
+    const pairs = [];
 
     poses.forEach((lm, i) => {
       const sig = this.signature(video, lm);
       if (!sig) return;
-      const raw = Math.max(compareSignatures(this.anchor, sig), compareSignatures(this.live, sig));
+      const raw = {};
+      for (const [id, r] of this.rivals) raw[id] = Math.max(compareSignatures(r.anchor, sig), compareSignatures(r.live, sig));
       const x = ((lm[11].x + lm[12].x + lm[23].x + lm[24].x) / 4) * aspect;
       const y = (lm[11].y + lm[12].y + lm[23].y + lm[24].y) / 4;
       const size = Math.abs((lm[23].y + lm[24].y - lm[11].y - lm[12].y) / 2) + 0.03;
@@ -198,23 +229,33 @@ export class RivalLock {
       let prev = null, bestD = size * 0.9;
       for (const t of free) {
         const d = Math.hypot(t.x - x, t.y - y);
-        if (d < bestD && Math.abs(t.raw - raw) < 0.2) { bestD = d; prev = t; }
+        if (d < bestD && Object.keys(raw).every(id => Math.abs((t.raw[id] ?? raw[id]) - raw[id]) < 0.2)) { bestD = d; prev = t; }
       }
       if (prev) free.splice(free.indexOf(prev), 1);
 
-      const score = prev ? prev.score + (raw - prev.score) * SMOOTH : raw;
-      const t = { x, y, raw, score, at: nowMs, index: i, rival: false };
+      const t = { x, y, raw, score: {}, at: nowMs, index: i, rival: null, sig };
       next.push(t);
-      if (score < (prev?.rival ? OFF : ON)) return;
-      const rank = score + (prev?.rival ? TIE : 0) + this._armed(lm) * TIE * 0.5;
-      if (!best || rank > best.rank) best = { t, rank, sig };
+      const armed = this._armed(lm) * TIE * 0.5;
+      for (const id of Object.keys(raw)) {
+        const before = prev?.score[id];
+        const score = t.score[id] = before === undefined ? raw[id] : before + (raw[id] - before) * SMOOTH;
+        const same = prev?.rival === id;
+        if (score >= (same ? OFF : ON)) pairs.push({ t, id, rank: score + (same ? TIE : 0) + armed });
+      }
     });
 
-    if (best) {
-      best.t.rival = true;
-      if (best.t.raw >= ADAPT_FROM) blend(this.live, best.sig, ADAPT);
+    // Cada rival es una sola persona y cada persona un solo rival: se reparten del más parecido al menos
+    pairs.sort((a, b) => b.rank - a.rank);
+    const taken = new Set();
+    for (const { t, id } of pairs) {
+      if (t.rival || taken.has(id)) continue;
+      t.rival = id;
+      taken.add(id);
+      this.who[t.index] = id;
+      const clear = Object.keys(t.raw).every(o => o === id || t.raw[o] < t.raw[id] - TIE);
+      if (clear && t.raw[id] >= ADAPT_FROM) blend(this.rivals.get(id).live, t.sig, ADAPT);
     }
-    this.index = best ? best.t.index : -1;
+    for (const t of next) t.sig = null;
     this.tracks = next.concat(free);
   }
 }

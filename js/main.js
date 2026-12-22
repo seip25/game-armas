@@ -56,6 +56,8 @@ const ui = {
   skinList: $('skin-list'), skinDesc: $('skin-desc'),
   killcam: $('killcam'), killcamImg: $('killcam-img'), killcamCap: $('killcam-cap'), duelBtn: $('duel-btn'),
   scanBox: $('scan-box'), scanTitle: $('scan-title'), scanSub: $('scan-sub'), scanFill: $('scan-fill'), rescanBtn: $('rescan-btn'),
+  scanChips: $('scan-chips'), scanSkip: $('scan-skip'), shieldTag: $('shield-tag'), finish: $('duel-finish'),
+  lobbyCount: $('lobby-count'), rematchBtn: $('rematch-btn'), goUnit: $('go-unit'), goSummary: $('go-summary'),
   spectate: $('spectate'), specVideo: $('spec-video'), specName: $('spec-name'), specStatus: $('spec-status'),
   specPrev: $('spec-prev'), specNext: $('spec-next'),
 };
@@ -208,7 +210,15 @@ const state = {
   coopPending: [],        // enemigos que llegaron mientras se armaba la vista
   skin: localStorage.getItem('ga_skin') || 'tactico',
   duelReady: false, duelManualReady: false,
-  rivalId: null,          // a quién se fijó en 1 vs 1 y duelo
+  scanTarget: null,       // a qué rival hay que fijar ahora (id), o null si se puede disparar
+  leaderId: null,         // todos contra todos: quién lleva la corona
+  shotPhoto: null,        // foto del último tiro acertado (online)
+  bestShot: null,         // la mejor baja de la partida: { img, name, head, metres, score }
+  drawAt: 0,              // duelo: cuándo llegó la señal
+  roundOver: false,       // entre rondas o sets
+  roundNote: '',          // detalle de cómo terminó la ronda
+  duelBest: 0,            // duelo: mejor reacción de esta partida (ms)
+  slowT: 0,               // cámara lenta al ganar el duelo
   infectionEndAt: 0,
 };
 // Estadísticas persistentes para desbloquear skins de armas
@@ -265,6 +275,10 @@ const online = new OnlineClient({
   onFightStart(msg) { handleFightStart(msg); },
   onDuelWait(msg) { handleDuelWait(msg); },
   onDuelDraw(msg) { handleDuelDraw(msg); },
+  onDuelFoul(msg) { handleDuelFoul(msg); },
+  onDuelRepeat(msg) { handleDuelRepeat(msg); },
+  onDuelResult(msg) { handleDuelResult(msg); },
+  onShielded(msg) { handleShielded(msg); },
   onRtc(from, data) { streamHub.handle(from, data); },
   onError(message) { setOnlineMsg(message, true); },
   onClose(reason) {
@@ -678,14 +692,41 @@ ui.lobbyLeave.addEventListener('click', () => {
   ui.menu.hidden = false;
 });
 ui.backLobbyBtn.addEventListener('click', () => online.backToLobby());
+ui.rematchBtn.addEventListener('click', () => {
+  const me = online.room?.players.find(p => p.id === online.playerId);
+  online.sendRematch(!me?.rematch);
+});
+
+/** Botón de revancha: lo tienen todos y arranca cuando aceptan los que siguen conectados. */
+function updateRematchUI(room) {
+  const isHost = room?.hostId === online.playerId;
+  ui.backLobbyBtn.hidden = !isHost;
+  ui.rematchBtn.hidden = room?.maxPlayers == null; // servidor viejo: no la conoce
+  if (ui.rematchBtn.hidden) { ui.goStreak.textContent = isHost ? '' : 'Esperando al anfitrión…'; return; }
+  const list = room.players.filter(p => p.connected);
+  const yes = list.filter(p => p.rematch);
+  const mine = yes.some(p => p.id === online.playerId);
+  const others = yes.filter(p => p.id !== online.playerId).map(p => p.name);
+  ui.rematchBtn.classList.toggle('waiting', mine);
+  ui.rematchBtn.textContent = mine ? `✓ REVANCHA (${yes.length}/${list.length})` : 'REVANCHA';
+  ui.goStreak.textContent = mine ? 'Arranca cuando acepten todos'
+    : others.length ? `${others.join(', ')} ${others.length > 1 ? 'quieren' : 'quiere'} revancha` : '';
+}
 
 function renderLobby(room, myId) {
   if (!room) return;
+  if (room.status === 'finished' && (state.coop || state.mode === 'online')) {
+    // Si el final llegó durante un corte de conexión, la pantalla todavía no se mostró
+    if (state.phase !== 'over') handleOnlineGameOver({ room, winner: null });
+    updateRematchUI(room);
+    return;
+  }
   if (state.coop && room.status === 'playing') {
     renderCoopBoard(room);
     return;
   }
   if (state.mode === 'online' && room.status === 'playing') {
+    syncRivals(room);
     // El aviso se pudo perder en un corte de conexión
     if (room.scanPhase && poseDetector.rival.locked && !room.players.find(p => p.id === myId)?.scanned) online.sendScanDone();
     updateOnlineStats(room, myId);
@@ -701,8 +742,10 @@ function renderLobby(room, myId) {
     streamHub.closeAll();
     setScope(false);
     hideKillcam();
-    ui.duelBtn.hidden = true;
+    updateDuelUI();
+    updateShieldUI();
     updateScanUI();
+    document.body.classList.remove('duel');
     ui.coopBoard.hidden = true;
     ui.hud.hidden = true;
     ui.gameover.hidden = true;
@@ -724,10 +767,12 @@ function renderLobby(room, myId) {
   const diffName = DIFFICULTIES[room.difficulty]?.name || 'Normal';
   const goal = room.mode === 'race' ? `${Math.round(room.duration / 60)} min · ${themeName} · ${diffName}`
     : room.mode === 'horde' ? `${room.hordeSize} enemigos · ${themeName} · ${diffName}`
-      : room.mode === 'duel' ? `Al mejor de ${room.scoreLimit} rondas · 1 disparo mata`
+      : room.mode === 'duel' ? `Gana quien sume ${room.scoreLimit} rondas · una sola bala`
         : room.mode === 'infection' ? 'Sobreviví 90 s · Zombis (200 HP) vs Humanos'
           : room.mode === 'elim' ? `Gana quien sume ${room.scoreLimit} rondas`
-            : `Meta ${room.scoreLimit} bajas`;
+            : room.setGoal ? `Al mejor de ${room.scoreLimit * 2 - 1} sets de ${room.setGoal} bajas`
+              : room.mode === 'ffa' && room.maxPlayers ? `Meta ${room.scoreLimit} puntos · el líder vale doble`
+                : `Meta ${room.scoreLimit} bajas`;
   ui.lobbyMode.textContent = `${MODE_LABELS[room.mode] || room.mode} · ${goal}${room.hasPassword ? ' · Con clave' : ''}`;
   ui.lobbyTeamRow.hidden = room.mode !== 'teams';
   const isHostNow = room.hostId === myId;
@@ -743,6 +788,7 @@ function renderLobby(room, myId) {
     ui.lobbyTeamRow.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.team === me.team));
   }
 
+  ui.lobbyCount.textContent = room.maxPlayers ? `${room.players.length}/${room.maxPlayers}` : '';
   ui.lobbyPlayers.innerHTML = '';
   for (const p of room.players) {
     const li = document.createElement('li');
@@ -751,13 +797,26 @@ function renderLobby(room, myId) {
     const connTag = p.connected === false ? '<span class="badge offline">Reconectando…</span>' : '';
     const wName = WEAPONS[p.weaponId]?.name || p.weaponId;
     const cName = COLOR_LABELS[p.shirtColor] || p.shirtColor;
-    li.innerHTML = `<span><b>${p.name}</b> <small>(${wName} · ${cName})</small></span><span>${connTag} ${teamTag} ${hostTag}</span>`;
+    li.innerHTML = `<span><b>${esc(p.name)}</b> <small>(${wName} · ${cName})</small></span><span>${connTag} ${teamTag} ${hostTag}</span>`;
     ui.lobbyPlayers.append(li);
   }
 
   const isHost = room.hostId === myId;
   ui.lobbyStart.hidden = !isHost;
   ui.lobbyStart.disabled = room.players.length < (bots ? 1 : 2);
+}
+
+/** Prende la cámara trasera. En la revancha reutiliza la que ya estaba abierta. */
+async function openCamera() {
+  if (!cameraStream?.getVideoTracks().some(t => t.readyState === 'live')) {
+    cameraStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false,
+    });
+    ui.video.srcObject = cameraStream;
+  }
+  await ui.video.play();
+  ui.video.classList.add('on');
 }
 
 async function startOnlinePlay(room) {
@@ -767,13 +826,7 @@ async function startOnlinePlay(room) {
   let camOk = false;
   if (!noCam) {
     try {
-      cameraStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
-        audio: false,
-      });
-      ui.video.srcObject = cameraStream;
-      await ui.video.play();
-      ui.video.classList.add('on');
+      await openCamera();
       camOk = true;
     } catch (e) {
       console.warn('Sin cámara en modo online', e);
@@ -810,9 +863,16 @@ async function startOnlinePlay(room) {
   state.infectionEndAt = room.mode === 'infection' ? performance.now() + (room.remainingMs ?? 90000) : 0;
   hideKillcam();
   setupRivalScan(room);
-  ui.duelBtn.hidden = room.mode !== 'duel' || needsRivalScan();
-  ui.duelBtn.classList.remove('ready');
-  ui.duelBtn.textContent = 'BAJAR ARMA (LISTO)';
+  document.body.classList.toggle('duel', room.mode === 'duel');
+  state.roundOver = false;
+  state.roundNote = '';
+  state.duelBest = 0;
+  state.leaderId = null;
+  state.shotPhoto = null;
+  state.bestShot = null;
+  state.headshots = 0;
+  state.streak = 0;
+  state.bestStreak = 0;
   state.shots = 0;
   state.hits = 0;
   state.kills = 0;
@@ -829,10 +889,11 @@ async function startOnlinePlay(room) {
     const ok = await poseDetector.init();
     if (state.mode !== 'online') return; // salió mientras cargaba
     if (rivalScanMode(room) && (!ok || !needsRivalScan())) online.sendScanDone();
-    if (!ok) ui.duelBtn.hidden = room.mode !== 'duel';
     if (ok) {
-      if (needsRivalScan()) showBanner('FIJÁ A TU RIVAL', 'Solo esa persona va a recibir tus tiros', 2600);
-      else if (room.mode === 'duel') showBanner('DUELO DEL OESTE', 'Bajá el celular hacia el piso (o tocá Listo) y esperá la señal', 3200);
+      if (needsRivalScan()) {
+        const many = poseDetector.rival.ids.length > 1;
+        showBanner(many ? 'FIJÁ A TUS RIVALES' : 'FIJÁ A TU RIVAL', many ? 'Uno por uno: solo ellos van a recibir tus tiros' : 'Solo esa persona va a recibir tus tiros', 2600);
+      } else if (room.mode === 'duel') showBanner('DUELO DEL OESTE', 'Bajá el celular hacia el piso y esperá la campana', 3200);
       else if (room.mode === 'infection') {
         const z = meStart?.role === 'zombie';
         showBanner(z ? '¡SOS EL ZOMBI!' : '¡SOS HUMANO!', z ? 'Infectá a los humanos · Tenés 200 de vida' : 'Sobreviví 90 segundos sin que te infecten', 3400, z);
@@ -840,7 +901,6 @@ async function startOnlinePlay(room) {
     } else showBanner('Sin detector de personas', poseDetector.error || 'Probá recargar la página', 3500);
   } else {
     if (rivalScanMode(room)) online.sendScanDone();
-    ui.duelBtn.hidden = room.mode !== 'duel';
     showBanner('Modo online sin cámara', 'Necesitás cámara trasera para detectar personas', 3500);
   }
   // Entró a una eliminación ya empezada: mira como espectador hasta la próxima ronda
@@ -853,40 +913,58 @@ async function startOnlinePlay(room) {
   }
 }
 
-// ---------------------------------------------------------------- Fijar al rival (1 vs 1 y duelo)
-const rivalScanMode = (room) => room?.mode === '1v1' || room?.mode === 'duel';
+// ---------------------------------------------------------------- Fijar a los rivales (1 vs 1, duelo y todos contra todos)
+const rivalScanMode = (room) => room?.mode === '1v1' || room?.mode === 'duel' || !!room?.scan;
+const rivalIds = (room) => room.players.filter(p => p.id !== online.playerId && p.playing !== false).map(p => p.id);
+const playerById = (id) => online.room?.players.find(p => p.id === id) || null;
 
-/** Falta fijar al rival: los tiros todavía no cuentan. */
+/** Falta fijar a un rival: el botón de fuego fija en vez de disparar. */
 function needsRivalScan() {
-  return state.mode === 'online' && poseDetector.rival.required && !poseDetector.rival.locked;
+  return state.mode === 'online' && state.scanTarget !== null;
 }
 
-/** Al empezar la partida. En la revancha contra la misma persona se conserva lo ya escaneado. */
+/** Al empezar la partida. En la revancha contra las mismas personas se conserva lo ya escaneado. */
 function setupRivalScan(room) {
-  const rivalId = rivalScanMode(room) ? room.players.find(p => p.id !== online.playerId)?.id : null;
-  if (!rivalId || rivalId !== state.rivalId || !poseDetector.rival.locked) poseDetector.rival.reset(!!rivalId);
-  state.rivalId = rivalId;
+  poseDetector.rival.reset(rivalScanMode(room) ? rivalIds(room) : [], true);
+  state.scanTarget = poseDetector.rival.pending[0] ?? null;
   updateScanUI();
+}
+
+/** Alguien se fue en medio de la partida: ya no hay que fijarlo. */
+function syncRivals(room) {
+  const lock = poseDetector.rival;
+  if (!lock.required) return;
+  lock.keepOnly(rivalIds(room));
+  if (state.scanTarget !== null && !lock.ids.includes(state.scanTarget)) state.scanTarget = lock.pending[0] ?? null;
 }
 
 function handleRivalScan(ev) {
   if (state.mode !== 'online') return;
-  if (ev === 'lost') {
+  if (ev.type === 'lost') {
     showBanner('No veo a nadie en la mira', 'Acercate un poco y que se le vea la ropa', 2200);
-  } else {
-    sfx.streak();
-    vibrate([30, 40, 30]);
-    state.triggerHeld = false; // que el dedo con el que fijó no empiece a disparar
-    online.sendScanDone();
-    ui.duelBtn.hidden = online.room?.mode !== 'duel' || online.room.duelPhase === 'draw';
-    const waiting = online.room?.scanPhase && online.room.players.some(p => p.id !== online.playerId && !p.scanned);
-    showBanner('¡RIVAL FIJADO!', online.room?.mode === 'duel' ? 'Ahora bajá el celular hacia el piso'
-      : waiting ? 'Esperando a que tu rival te fije…' : 'Solo él recibe tus tiros', 2200);
+    updateScanUI();
+    return;
+  }
+  sfx.streak();
+  vibrate([30, 40, 30]);
+  state.triggerHeld = false; // que el dedo con el que fijó no empiece a disparar
+  const lock = poseDetector.rival;
+  const name = esc(playerById(ev.id)?.name || 'Rival');
+  state.scanTarget = lock.pending[0] ?? null;
+  const room = online.room;
+  if (state.scanTarget === null) online.sendScanDone();
+  const waiting = room?.scanPhase && room.players.some(p => p.id !== online.playerId && p.playing !== false && !p.scanned);
+  if (ev.alike) showBanner(`¡OJO CON ${name}!`, `Viste casi igual que ${esc(playerById(ev.alike)?.name || 'otro')}: se pueden confundir`, 3600);
+  else if (state.scanTarget !== null) showBanner(`¡${name} FIJADO!`, `Ahora buscá a ${esc(playerById(state.scanTarget)?.name || 'otro rival')}`, 1800);
+  else {
+    showBanner('¡RIVAL FIJADO!', room?.mode === 'duel' ? 'Ahora bajá el celular hacia el piso'
+      : waiting ? (lock.ids.length > 1 ? 'Esperando a que fijen los demás…' : 'Esperando a que tu rival te fije…')
+        : lock.ids.length > 1 ? 'Solo ellos reciben tus tiros' : 'Solo él recibe tus tiros', 2200);
   }
   updateScanUI();
 }
 
-/** Los dos fijaron a su rival: empiezan a valer los tiros. */
+/** Todos fijaron a sus rivales: empiezan a valer los tiros. */
 function handleFightStart(msg) {
   if (state.mode !== 'online') return;
   updateOnlineStats(msg.room, online.playerId);
@@ -894,27 +972,94 @@ function handleFightStart(msg) {
   showBanner('¡A JUGAR!', needsRivalScan() ? 'Fijá a tu rival para poder dispararle' : 'Tiro a la cabeza hace más daño · Cubrite detrás de objetos', 2400);
 }
 
+let scanChipsKey = '';
 function updateScanUI() {
   const lock = poseDetector.rival;
-  const need = needsRivalScan() && poseDetector.ready && state.onlineAlive && state.phase === 'play';
+  const live = poseDetector.ready && state.phase === 'play';
+  const need = needsRivalScan() && live && state.onlineAlive;
+  const many = lock.ids.length > 1;
   if (ui.scanBox.hidden === need) ui.scanBox.hidden = !need;
-  const canRedo = state.mode === 'online' && lock.required && lock.locked && state.phase === 'play';
+  const canRedo = state.mode === 'online' && lock.required && live && !needsRivalScan();
   if (ui.rescanBtn.hidden === canRedo) ui.rescanBtn.hidden = !canRedo;
+  const redo = many ? (lock.pending.length ? `Fijar rivales (faltan ${lock.pending.length})` : '↺ Fijar rivales') : '↺ Fijar rival';
+  if (ui.rescanBtn.textContent !== redo) ui.rescanBtn.textContent = redo;
   const label = need ? 'FIJAR' : 'FUEGO';
   if (ui.fire.textContent !== label) ui.fire.textContent = label;
   if (!need) return;
-  const title = lock.scanning ? 'Fijando…' : 'Apuntá a tu rival y tocá FIJAR';
+  const who = many ? playerById(state.scanTarget)?.name || 'tu rival' : 'tu rival';
+  const title = lock.scanning ? (many ? `Fijando a ${who}…` : 'Fijando…') : `Apuntá a ${who} y tocá FIJAR`;
   if (ui.scanTitle.textContent !== title) {
     ui.scanTitle.textContent = title;
     ui.scanSub.textContent = lock.scanning ? 'Mantenelo en la mira' : 'Que se le vean la remera y el pantalón';
   }
   ui.scanFill.style.transform = `scaleX(${lock.progress})`;
+  // Con varios rivales: uno por nombre, para elegir a quién fijar o repetir
+  const list = many ? lock.ids.map(id => ({ id, name: playerById(id)?.name || '?', ok: lock.has(id), on: id === state.scanTarget })) : [];
+  const key = JSON.stringify(list);
+  if (key !== scanChipsKey) {
+    scanChipsKey = key;
+    ui.scanChips.innerHTML = list.map(r =>
+      `<button type="button" data-id="${esc(r.id)}" class="${r.ok ? 'ok' : ''}${r.on ? ' on' : ''}">${r.ok ? '✓ ' : ''}${esc(r.name)}</button>`).join('');
+  }
+  const canSkip = many && (!online.room?.scanPhase || !lock.pending.length);
+  if (ui.scanSkip.hidden === canSkip) ui.scanSkip.hidden = !canSkip;
+  const skip = lock.pending.length ? 'Seguir jugando' : 'Listo';
+  if (ui.scanSkip.textContent !== skip) ui.scanSkip.textContent = skip;
+}
+
+ui.scanChips.addEventListener('click', (e) => {
+  const id = e.target.closest('button')?.dataset.id;
+  if (!id || !poseDetector.rival.ids.includes(id)) return;
+  poseDetector.rival.cancelScan();
+  state.scanTarget = id;
+  updateScanUI();
+});
+ui.scanSkip.addEventListener('click', () => {
+  poseDetector.rival.cancelScan();
+  state.scanTarget = null;
+  updateScanUI();
+});
+
+// ---- Escudo al reaparecer
+/** Milisegundos de escudo que le quedan a un jugador. */
+function shieldLeft(p) {
+  if (!p?.shieldMs || !p.alive) return 0;
+  return Math.max(0, p.shieldMs - (performance.now() - (online.room?.at ?? 0)));
+}
+
+function updateShieldUI() {
+  const left = state.mode === 'online' && state.phase === 'play' ? shieldLeft(playerById(online.playerId)) : 0;
+  const on = left > 0;
+  if (ui.shieldTag.hidden === on) ui.shieldTag.hidden = !on;
+  if (!on) return;
+  const text = `ESCUDO ${Math.ceil(left / 1000)}`;
+  if (ui.shieldTag.textContent !== text) ui.shieldTag.textContent = text;
+}
+
+function handleShielded(msg) {
+  if (state.mode !== 'online') return;
+  sfx.empty();
+  flashText(window.innerWidth / 2, window.innerHeight * 0.44, 'TIENE ESCUDO', 'blocked');
 }
 
 function updateOnlineStats(room, myId) {
   if (!room) return;
   const me = room.players.find(p => p.id === myId);
-  if (room.mode === 'teams') {
+  if (room.leaderId !== state.leaderId && room.status === 'playing') {
+    state.leaderId = room.leaderId ?? null;
+    if (state.leaderId === myId) flashText(window.innerWidth / 2, window.innerHeight * 0.36, '👑 VAS PRIMERO: VALÉS DOBLE', 'head');
+  }
+  if (room.setGoal) {
+    ui.statALabel.textContent = 'SETS';
+    ui.statBLabel.textContent = 'BAJAS';
+    ui.wave.textContent = `${me?.wins ?? 0}/${room.scoreLimit}`;
+    ui.score.textContent = `${me?.setKills ?? 0}/${room.setGoal}`;
+  } else if (room.mode === 'ffa' && room.maxPlayers) {
+    ui.statALabel.textContent = 'PUNTOS';
+    ui.statBLabel.textContent = 'META';
+    ui.wave.textContent = me?.score ?? 0;
+    ui.score.textContent = room.scoreLimit;
+  } else if (room.mode === 'teams') {
     ui.statALabel.textContent = 'ROJO';
     ui.statBLabel.textContent = 'AZUL';
     ui.wave.textContent = room.teamScores?.red ?? 0;
@@ -944,8 +1089,10 @@ function renderPvpBoard(room, myId) {
   if (!room || state.mode !== 'online' || state.coop) return;
   const elim = room.mode === 'elim' || room.mode === 'duel';
   const inf = room.mode === 'infection';
+  const sets = !!room.setGoal;
+  const pts = room.mode === 'ffa' && !!room.maxPlayers;
   const players = [...room.players].sort((a, b) =>
-    elim ? (b.wins - a.wins) || (b.kills - a.kills) : (b.kills - a.kills) || (a.deaths - b.deaths));
+    sets ? (b.wins - a.wins) || (b.setKills - a.setKills) : pts ? (b.score - a.score) || (a.deaths - b.deaths) : elim ? (b.wins - a.wins) || (b.kills - a.kills) : (b.kills - a.kills) || (a.deaths - b.deaths));
   let head;
   if (room.mode === 'duel') {
     const st = room.duelPhase === 'draw' ? '¡DISPARÁ!' : room.duelPhase === 'wait' ? 'ESPERÁ…' : 'BAJEN EL ARMA';
@@ -956,17 +1103,18 @@ function renderPvpBoard(room, myId) {
   } else if (elim) {
     head = `<div>ELIMINACIÓN · RONDA ${room.round || 1}</div><div class="big">${players.filter(p => p.alive).length} en pie</div>`;
   } else {
-    head = `<div>${esc(MODE_LABELS[room.mode] || room.mode).toUpperCase()} · A ${room.scoreLimit}</div>`
+    head = `<div>${esc(MODE_LABELS[room.mode] || room.mode).toUpperCase()} · ${sets ? `SET ${room.round || 1}` : `A ${room.scoreLimit}`}</div>`
       + (room.scanPhase ? '<div class="big">FIJANDO…</div>' : '');
   }
   const rows = players.slice(0, 8).map(p => {
     const badge = room.mode === 'teams' ? (p.team === 'red' ? '🔴 ' : '🔵 ')
       : inf ? (p.role === 'zombie' ? '🧟 ' : '🧑 ')
-        : (room.scanPhase && p.scanned) || (room.mode === 'duel' && p.duelReady && room.duelPhase !== 'draw') ? '✓ ' : '';
-    const val = elim ? `${p.wins}★ · ${p.kills}` : `${p.kills} / ${p.deaths}`;
+        : p.id === room.leaderId ? '👑 ' : (room.scanPhase && p.scanned) || (room.mode === 'duel' && p.duelReady && room.duelPhase !== 'draw') ? '✓ ' : '';
+    const val = sets ? `${p.wins}★ · ${p.setKills}` : pts ? `${p.score} pts` : elim ? `${p.wins}★ · ${p.kills}` : `${p.kills} / ${p.deaths}`;
     return `<li class="${p.id === myId ? 'me' : ''}${p.alive ? '' : ' down'}"><span>${badge}${esc(p.name)}</span><b>${val}</b></li>`;
   }).join('');
   ui.coopBoard.innerHTML = `${head}<ol>${rows}</ol>`;
+  ui.coopBoard.classList.add('pvp');
   ui.coopBoard.hidden = false;
   if (spec.active) refreshSpectateTarget(room);
 }
@@ -986,13 +1134,13 @@ function hideKillcam() {
 }
 
 /** Trazador entrante desde el rival visible en cámara (o desde el frente) cuando recibís un tiro o rozón. */
-function spawnIncomingPvpTracer(hitMe = true) {
+function spawnIncomingPvpTracer(hitMe = true, attackerId = null) {
   camera.updateMatrixWorld(true);
   camera.getWorldPosition(camPos);
   camera.getWorldDirection(camDir);
   const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
   const up = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1);
-  const p = poseDetector.firstPersonScreen(ui.video);
+  const p = poseDetector.firstPersonScreen(ui.video, attackerId);
   const dist = p ? p.dist : 7;
   const offX = p ? (p.x - 0.5) * dist * 1.1 : (Math.random() - 0.5) * 1.6;
   const offY = p ? (0.5 - p.y) * dist * 0.7 : 0.1;
@@ -1001,25 +1149,139 @@ function spawnIncomingPvpTracer(hitMe = true) {
   fx.tracer(from, to, 0xff4040, hitMe ? 0.018 : 0.012);
 }
 
-function handleNearMiss() {
+function handleNearMiss(msg) {
   if (state.mode !== 'online' || !state.onlineAlive) return;
   sfx.whizz();
-  spawnIncomingPvpTracer(false);
+  spawnIncomingPvpTracer(false, msg.attackerId);
+}
+
+// ---------------------------------------------------------------- Duelo del Oeste
+const inDuel = () => state.mode === 'online' && online.room?.mode === 'duel';
+const fmtMs = (ms) => `${(ms / 1000).toFixed(2).replace('.', ',')} s`;
+const DOWN_ENTER = -0.6;  // la cámara mira unos 37° hacia abajo: arma baja
+const DOWN_EXIT = -0.42;  // y vuelve a subir de los 25°: la levantó
+
+/** Listo = celular apuntando al piso. El botón queda solo para equipos sin giroscopio. */
+function updateDuelReady() {
+  const room = online.room;
+  if (!inDuel() || !state.onlineAlive || state.roundOver || room.duelPhase === 'draw') return;
+  camera.getWorldDirection(camDir);
+  const down = camDir.y < (state.duelReady ? DOWN_EXIT : DOWN_ENTER);
+  const ready = !(needsRivalScan() && poseDetector.ready) && (down || (!look.hasGyro && state.duelManualReady));
+  if (ready === state.duelReady) return;
+  state.duelReady = ready;
+  online.sendDuelReady(ready);
+}
+
+function updateDuelUI() {
+  const phase = online.room?.duelPhase;
+  const show = inDuel() && state.phase === 'play' && state.onlineAlive && !state.roundOver && phase !== 'draw'
+    && !(needsRivalScan() && poseDetector.ready);
+  if (ui.duelBtn.hidden === show) ui.duelBtn.hidden = !show;
+  if (!show) return;
+  const text = phase === 'wait' ? 'ESPERÁ LA CAMPANA…'
+    : state.duelReady ? '✓ LISTO · ESPERANDO'
+      : look.hasGyro ? '⬇ BAJÁ EL CELULAR' : 'BAJAR ARMA (LISTO)';
+  if (ui.duelBtn.textContent !== text) ui.duelBtn.textContent = text;
+  ui.duelBtn.classList.toggle('ready', state.duelReady);
+  ui.duelBtn.classList.toggle('info', look.hasGyro || phase === 'wait'); // solo informa: no se toca
 }
 
 function handleDuelWait(msg) {
   if (state.mode !== 'online') return;
   updateOnlineStats(msg.room, online.playerId);
-  showBanner('ESPERÁ LA SEÑAL…', 'Mantené el arma baja hasta el aviso', 0);
+  showBanner('ESPERÁ LA CAMPANA…', 'Si te movés antes es falta', 0);
 }
 
 function handleDuelDraw(msg) {
   if (state.mode !== 'online') return;
-  ui.duelBtn.hidden = true;
+  state.drawAt = performance.now();
   updateOnlineStats(msg.room, online.playerId);
-  sfx.streak();
+  sfx.bell();
   vibrate([60, 30, 80]);
-  showBanner('¡DESENFUNDÁ!', '¡El primer tiro gana la ronda!', 1600, true);
+  showBanner('¡DESENFUNDÁ!', 'Tenés una sola bala', 1600, true);
+}
+
+function handleDuelFoul(msg) {
+  if (state.mode !== 'online') return;
+  updateOnlineStats(msg.room, online.playerId);
+  sfx.empty();
+  const mine = msg.playerId === online.playerId;
+  if (msg.lost) {
+    state.roundNote = mine ? 'Te adelantaste dos veces' : `${esc(msg.name)} se adelantó dos veces`;
+    if (mine) state.onlineAlive = false;
+    return; // enseguida llega el fin de la ronda
+  }
+  vibrate(mine ? [120, 60, 120] : 40);
+  showBanner(mine ? '¡TE ADELANTASTE!' : `${esc(msg.name)} SE ADELANTÓ`, mine ? 'Si pasa otra vez perdés la ronda' : 'Bajen el arma: se vuelve a empezar', 2400, mine);
+}
+
+function handleDuelRepeat(msg) {
+  if (state.mode !== 'online') return;
+  updateOnlineStats(msg.room, online.playerId);
+  state.duelReady = false;
+  state.duelManualReady = false;
+  resetLoadout();
+  updateHUD();
+  showBanner(msg.reason === 'time' ? 'SE ACABÓ EL TIEMPO' : 'NADIE ACERTÓ', 'Se repite la ronda: bajen el arma', 2400);
+}
+
+/** Quién desenfundó más rápido, con el tiempo que midió cada celular. */
+function handleDuelResult(msg) {
+  if (state.mode !== 'online') return;
+  const mine = msg.shots.find(s => s.id === online.playerId);
+  const other = msg.shots.find(s => s.id !== online.playerId);
+  const won = msg.winnerId === online.playerId;
+  const parts = [];
+  if (mine?.hit) {
+    let best = 0;
+    try { best = Number(localStorage.getItem('ga_duel_best')) || 0; } catch { /* sin guardar */ }
+    const record = !best || mine.t < best;
+    if (record) { try { localStorage.setItem('ga_duel_best', String(mine.t)); } catch { /* sin guardar */ } }
+    state.duelBest = state.duelBest ? Math.min(state.duelBest, mine.t) : mine.t;
+    parts.push(`Desenfundaste en ${fmtMs(mine.t)}${record && best ? ' · ¡Récord!' : ''}`);
+  } else if (mine) parts.push('Tu bala no pegó');
+  if (other?.hit) parts.push(`${esc(playerById(other.id)?.name || 'Rival')}: ${fmtMs(other.t)}`);
+  state.roundNote = parts.join(' · ');
+  if (won) playDuelFinish();
+}
+
+/** Guarda la imagen de la cámara en el momento del disparo, para la cámara lenta. */
+function grabDuelFrame() {
+  const v = ui.video, c = ui.finish;
+  c.dataset.ok = '';
+  if (v.readyState < 2 || !v.videoWidth) return;
+  c.width = window.innerWidth;
+  c.height = window.innerHeight;
+  const k = Math.max(c.width / v.videoWidth, c.height / v.videoHeight);
+  const w = v.videoWidth * k, h = v.videoHeight * k;
+  c.getContext('2d').drawImage(v, (c.width - w) / 2, (c.height - h) / 2, w, h);
+  c.dataset.ok = '1';
+}
+
+/** Cámara lenta al ganar: se congela el instante del tiro con el impacto en cámara lenta. */
+let finishTimer = 0;
+function playDuelFinish() {
+  if (ui.finish.dataset.ok !== '1') return;
+  ui.finish.hidden = false;
+  document.body.classList.add('duel-finish');
+  state.slowT = 1.8;
+  camera.updateMatrixWorld(true);
+  camera.getWorldPosition(camPos);
+  camera.getWorldDirection(camDir);
+  tmpV.copy(camPos).addScaledVector(camDir, 5);
+  if (weapon) fx.tracer(weapon.muzzle.getWorldPosition(new THREE.Vector3()), tmpV, 0xffd080, 0.03);
+  fx.impact(tmpV, 0xffd080, 0.3, true);
+  fx.blood(tmpV, 0x8a0808, 16, 0.05);
+  clearTimeout(finishTimer);
+  finishTimer = setTimeout(stopDuelFinish, 1800);
+}
+function stopDuelFinish() {
+  clearTimeout(finishTimer);
+  state.slowT = 0;
+  ui.finish.hidden = true;
+  ui.finish.dataset.ok = '';
+  document.body.classList.remove('duel-finish');
 }
 
 function handleOnlineDamaged(msg) {
@@ -1034,7 +1296,7 @@ function handleOnlineDamaged(msg) {
     sfx.hurt();
     vibrate(120);
     fx.shake = Math.max(fx.shake, 0.3);
-    if (!msg.grenade) spawnIncomingPvpTracer(true);
+    if (!msg.grenade) spawnIncomingPvpTracer(true, msg.attackerId);
     restartAnim(ui.vignette, 'hit', 60);
     updateHUD();
   } else if (msg.attackerId === online.playerId) {
@@ -1046,6 +1308,15 @@ function handleOnlineDamaged(msg) {
   }
 }
 
+/** Se queda con la foto de la mejor baja: primero las de cabeza, después las más lejanas. */
+function keepBestShot(msg, head) {
+  const shot = state.shotPhoto;
+  if (!shot || msg.grenade || (shot.id && shot.id !== msg.victimId)) return;
+  const score = (head ? 100 : 0) + (shot.metres || 0);
+  if (state.bestShot && state.bestShot.score >= score) return;
+  state.bestShot = { img: shot.img, name: msg.victimName, head, metres: shot.metres, score };
+}
+
 function handleOnlineKilled(msg) {
   if (state.mode !== 'online') return;
   const head = msg.zone === 'head';
@@ -1055,9 +1326,15 @@ function handleOnlineKilled(msg) {
   if (msg.killerId === online.playerId) {
     sfx.kill();
     vibrate([20, 30, 40]);
+    state.streak++;
+    state.bestStreak = Math.max(state.bestStreak, state.streak);
+    if (head) state.headshots++;
+    if (msg.bounty) flashText(window.innerWidth / 2, window.innerHeight * 0.38, '👑 ¡ERA EL LÍDER! ×2', 'head');
+    keepBestShot(msg, head);
     recordCareerStat(1, head ? 1 : 0, 0);
   }
   if (msg.victimId === online.playerId) {
+    state.streak = 0;
     state.onlineAlive = false;
     state.hp = 0;
     setScope(false);
@@ -1090,7 +1367,7 @@ function handleOnlineRespawned(msg) {
     hideKillcam();
     refillPvpGrenades();
     updateHUD();
-    showBanner(me?.role === 'zombie' ? '¡SOS ZOMBI! (200 HP)' : '¡DE VUELTA!', me?.role === 'zombie' ? 'Infectá a los humanos' : '', 1500, me?.role === 'zombie');
+    showBanner(me?.role === 'zombie' ? '¡SOS ZOMBI! (200 HP)' : '¡DE VUELTA!', me?.role === 'zombie' ? 'Infectá a los humanos' : me?.shieldMs ? 'Tenés escudo: se pierde si disparás' : '', 1500, me?.role === 'zombie');
   }
   updateOnlineStats(msg.room, online.playerId);
 }
@@ -1100,7 +1377,13 @@ function handleRoundOver(msg) {
   if (state.mode !== 'online') return;
   updateOnlineStats(msg.room, online.playerId);
   const mine = msg.winnerId === online.playerId;
-  showBanner(mine ? '¡GANASTE LA RONDA!' : `${msg.winnerName} gana la ronda ${msg.round}`, 'La próxima arranca en 4 segundos', 3600, mine);
+  state.roundOver = true;
+  state.triggerHeld = false;
+  const set = !!msg.room?.setGoal;
+  const note = state.roundNote || (set ? msg.room.players.map(p => `${esc(p.name)} ${p.wins}`).join(' · ') : '');
+  state.roundNote = '';
+  showBanner(mine ? (set ? '¡GANASTE EL SET!' : '¡GANASTE LA RONDA!') : `${esc(msg.winnerName)} gana ${set ? 'el set' : 'la ronda'} ${msg.round}`,
+    note || `${set ? 'El próximo' : 'La próxima'} arranca en 4 segundos`, 3600, mine);
   if (mine) sfx.streak();
 }
 
@@ -1114,15 +1397,17 @@ function handleRoundStart(msg) {
   state.pvpFrozenT = 0;
   state.duelReady = false;
   state.duelManualReady = false;
+  state.roundOver = false;
+  state.roundNote = '';
+  stopDuelFinish();
   const isDuel = msg.room?.mode === 'duel';
-  ui.duelBtn.hidden = !isDuel || (needsRivalScan() && poseDetector.ready);
-  ui.duelBtn.classList.remove('ready');
-  ui.duelBtn.textContent = 'BAJAR ARMA (LISTO)';
   refillPvpGrenades();
   resetLoadout();
   updateOnlineStats(msg.room, online.playerId);
   updateHUD();
-  showBanner(`RONDA ${msg.round}`, isDuel ? 'Bajá el celular hacia el piso para empezar' : '¡El último en pie gana!', 2000);
+  const set = msg.room?.setGoal;
+  showBanner(`${set ? 'SET' : 'RONDA'} ${msg.round}`, isDuel ? 'Bajá el celular hacia el piso para empezar'
+    : set ? `Gana el set quien llegue a ${set} bajas` : '¡El último en pie gana!', 2000);
   sfx.wave();
 }
 
@@ -1223,6 +1508,18 @@ function watchSpecTarget(p) {
 ui.specPrev.addEventListener('click', () => cycleSpectate(-1));
 ui.specNext.addEventListener('click', () => cycleSpectate(1));
 
+/** Resumen de la partida contra personas: puntería, cabezas, racha y la foto de la mejor baja. */
+function renderMatchSummary(room) {
+  const acc = state.shots ? Math.min(100, Math.round((state.hits / state.shots) * 100)) : 0;
+  const cells = [[`${acc}%`, 'puntería'], [state.headshots, 'a la cabeza'], [state.bestStreak, 'mejor racha']];
+  if (room?.mode === 'duel') cells[2] = [state.duelBest ? fmtMs(state.duelBest) : '—', 'mejor reacción'];
+  const b = state.bestShot;
+  const how = b ? [b.head ? 'a la cabeza' : '', b.metres ? `a ${Math.round(b.metres)} m` : ''].filter(Boolean).join(' ') : '';
+  ui.goSummary.innerHTML = `<div class="sum-row">${cells.map(([v, l]) => `<div><b>${v}</b><small>${l}</small></div>`).join('')}</div>`
+    + (b ? `<figure><img alt="Tu mejor baja" src="${b.img}"><figcaption>Tu mejor baja: ${esc(b.name)}${how ? ` ${how}` : ''}</figcaption></figure>` : '');
+  ui.goSummary.hidden = false;
+}
+
 function handleOnlineGameOver(msg) {
   if (state.coop) { handleCoopGameOver(msg); return; }
   if (state.mode !== 'online') return;
@@ -1233,17 +1530,30 @@ function handleOnlineGameOver(msg) {
   state.phase = 'over';
   state.triggerHeld = false;
   const me = msg.room?.players?.find(p => p.id === online.playerId);
-  const isHost = msg.room?.hostId === online.playerId;
 
   ui.goTitle.innerHTML = 'FIN DE <span>PARTIDA</span>';
-  ui.goSub.innerHTML = `Ganador: <b>${msg.winner}</b>`;
-  ui.goScore.textContent = me?.kills ?? 0;
+  const room = msg.room;
+  ui.goSub.innerHTML = msg.winner ? `Ganador: <b>${esc(msg.winner)}</b>${state.roundNote ? `<br>${state.roundNote}` : ''}` : '';
+  state.roundNote = '';
+  state.roundOver = false;
+  const [value, unit] = room?.setGoal ? [me?.wins, 'sets'] : room?.mode === 'duel' || room?.mode === 'elim' ? [me?.wins, 'rondas']
+    : room?.mode === 'ffa' && room.maxPlayers ? [me?.score, 'puntos'] : [me?.kills, 'bajas'];
+  ui.goScore.textContent = value ?? 0;
+  ui.goUnit.textContent = unit;
   ui.goDetail.textContent = `${me?.kills ?? 0} bajas · ${me?.deaths ?? 0} muertes`;
-  ui.goStreak.textContent = isHost ? '' : 'Esperando al anfitrión…';
+  renderMatchSummary(room);
   ui.retry.hidden = true;
-  ui.backLobbyBtn.hidden = !isHost;
-  ui.gameover.hidden = false;
+  updateRematchUI(room);
   updateScanUI();
+  updateDuelUI();
+  updateShieldUI();
+  if (state.slowT > 0) {
+    // Ganó el duelo: primero se ve la cámara lenta
+    showBanner('¡GANASTE EL DUELO!', '', 1600, true);
+    setTimeout(() => { if (state.phase === 'over' && state.mode === 'online') ui.gameover.hidden = false; }, 1700);
+    return;
+  }
+  ui.gameover.hidden = false;
   showBanner('', '', 0);
 }
 
@@ -1261,13 +1571,7 @@ async function setupCameraView() {
   let camOk = false;
   if (!noCam) {
     try {
-      cameraStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
-        audio: false,
-      });
-      ui.video.srcObject = cameraStream;
-      await ui.video.play();
-      ui.video.classList.add('on');
+      await openCamera();
       camOk = true;
     } catch (e) {
       console.warn('Sin cámara', e);
@@ -1360,7 +1664,10 @@ function handleHitTest(frame) {
 
 // ---------------------------------------------------------------- Partida
 /** Arma con las cartas de la partida aplicadas (online no hay cartas). */
-const weaponStats = (id) => boostWeapon(WEAPONS[id] || WEAPONS.pistola, state.perks);
+const weaponStats = (id) => {
+  const w = boostWeapon(WEAPONS[id] || WEAPONS.pistola, state.perks);
+  return inDuel() ? { ...w, mag: 1 } : w; // duelo: una sola bala
+};
 
 function equipWeapon(id) {
   if (weapon) {
@@ -1401,7 +1708,7 @@ function resetLoadout() {
   state.ammoBy = {};
   state.holsterAt = 0;
   weapon = disposeWeaponKeepNothing();
-  equipWeapon(state.primaryId);
+  equipWeapon(inDuel() ? 'revolver' : state.primaryId);
 }
 function disposeWeaponKeepNothing() {
   if (weapon) {
@@ -1416,6 +1723,7 @@ function disposeWeaponKeepNothing() {
 function swapWeapon() {
   if (state.phase !== 'play' || !weapon || state.swapLock > 0) return;
   if (state.mode === 'online' && !state.onlineAlive) return;
+  if (inDuel()) return;
   const next = weapon.id === state.primaryId ? state.secondaryId : state.primaryId;
   if (next === weapon.id) return;
   setScope(false);
@@ -2049,7 +2357,7 @@ function updateGrenadeTrajectory() {
 }
 
 function canThrowGrenade() {
-  if (state.phase !== 'play' || state.coopDown) return false;
+  if (state.phase !== 'play' || state.coopDown || inDuel()) return false;
   if (state.mode === 'online' && !state.onlineAlive) return false;
   ensureGrenadeType();
   return (state.gInv[state.gType] || 0) > 0;
@@ -2143,7 +2451,7 @@ function detonate(type, pos, mine = false) {
     const sp = tmpV2.copy(pos).setY(pos.y + 0.8).project(camera);
     if (sp.z < 1 && Math.abs(sp.x) < 1.2 && Math.abs(sp.y) < 1.2) {
       const near = poseDetector.personAt(ui.video, (sp.x + 1) / 2, (1 - sp.y) / 2, type === 'flash' ? 0.25 : 0.12);
-      if (near) online.sendGrenade(type, near.color);
+      if (near) online.sendGrenade(type, near.color, near.id);
     }
   }
 }
@@ -2196,16 +2504,27 @@ function tryFire() {
   if (state.mode === 'online' && !state.onlineAlive) return;
   if (state.coopDown) return;
   if (needsRivalScan() && poseDetector.ready) {
-    poseDetector.rival.startScan(performance.now());
+    poseDetector.rival.startScan(state.scanTarget, performance.now());
     return;
   }
   if (state.mode === 'online' && online.room?.scanPhase) {
     if (state.cooldown > 0) return;
     state.cooldown = 0.5;
     sfx.empty();
-    flashText(window.innerWidth / 2, window.innerHeight * 0.44, 'ESPERANDO AL RIVAL', 'blocked');
+    flashText(window.innerWidth / 2, window.innerHeight * 0.44, poseDetector.rival.ids.length > 1 ? 'ESPERANDO A LOS DEMÁS' : 'ESPERANDO AL RIVAL', 'blocked');
     return;
   }
+  if (state.mode === 'online' && state.roundOver) return;
+  const duel = inDuel();
+  if (duel && online.room.duelPhase !== 'draw') {
+    if (state.cooldown > 0) return;
+    state.cooldown = 0.5;
+    sfx.empty();
+    if (online.room.duelPhase === 'wait') online.sendDuelEarly(); // disparar antes de la señal es falta
+    else flashText(window.innerWidth / 2, window.innerHeight * 0.44, '¡ESPERÁ LA CAMPANA!', 'blocked');
+    return;
+  }
+  const reaction = duel ? performance.now() - state.drawAt : 0;
   if (state.pvpFrozenT > 0) { sfx.empty(); return; }
   if (state.reloading > 0 || state.cooldown > 0) return;
   const w = weapon.stats;
@@ -2226,13 +2545,17 @@ function tryFire() {
   if (state.scoped) muzzlePos.copy(camPos).addScaledVector(up, -0.05).addScaledVector(camDir, 0.3);
 
   if (state.mode === 'online') {
-    if (online.room?.mode === 'duel' && online.room.duelPhase !== 'draw') {
-      sfx.empty();
-      flashText(window.innerWidth / 2, window.innerHeight * 0.44, '¡ESPERÁ LA SEÑAL!', 'blocked');
-      return;
+    const self = playerById(online.playerId);
+    if (shieldLeft(self) > 0) {
+      online.sendShieldOff();
+      self.shieldMs = 0;
     }
+    if (!w.auto) poseDetector.refresh(ui.video);
     const hit = poseDetector.checkCrosshair(ui.video);
-    if (hit.hit) {
+    if (hit.hit && hit.id && playerById(hit.id)?.alive === false) {
+      fx.tracer(muzzlePos, tmpV.copy(camPos).addScaledVector(camDir, 18));
+      flashText(window.innerWidth / 2, window.innerHeight * 0.44, 'YA CAYÓ', 'blocked');
+    } else if (hit.hit) {
       const dist = hit.dist || 8;
       tmpV.copy(camPos).addScaledVector(camDir, dist);
       fx.tracer(muzzlePos, tmpV, hit.zone === 'head' ? 0xffe066 : 0xffd080, 0.018);
@@ -2240,11 +2563,16 @@ function tryFire() {
       fx.blood(tmpV, 0x8a0808, hit.zone === 'head' ? 14 : 7, 0.05);
       state.hits++;
       const kc = poseDetector.captureKillcam(ui.video, hit.zone);
-      online.sendHit(hit.zone, weapon.id, hit.color, kc);
+      state.shotPhoto = kc ? { img: kc, id: hit.id, metres: hit.metres } : null;
+      if (duel) grabDuelFrame();
+      online.sendHit(hit.zone, weapon.id, hit.color, kc, {
+        victimId: hit.id || undefined, dist: hit.metres || undefined, t: duel ? Math.round(reaction) : undefined,
+      });
     } else if (hit.bystander) {
       // Alguien que no juega: el tiro no cuenta
       fx.tracer(muzzlePos, tmpV.copy(camPos).addScaledVector(camDir, 18));
-      flashText(window.innerWidth / 2, window.innerHeight * 0.44, 'NO ES TU RIVAL', 'blocked');
+      flashText(window.innerWidth / 2, window.innerHeight * 0.44, poseDetector.rival.locked ? 'NO ES TU RIVAL' : 'SIN FIJAR', 'blocked');
+      if (duel) state.ammo++; // la única bala no se pierde por apuntarle a otro
       if (hit.near) online.sendMiss();
     } else if (hit.blocked) {
       const dist = Math.max(1.0, (hit.dist || 4) * 0.85);
@@ -2253,9 +2581,14 @@ function tryFire() {
       fx.groundImpact(tmpV);
       flashText(window.innerWidth / 2, window.innerHeight * 0.44, 'CUBIERTO', 'blocked');
       online.sendMiss();
+      if (duel) online.sendDuelMiss(Math.round(reaction));
     } else {
       fx.tracer(muzzlePos, tmpV.copy(camPos).addScaledVector(camDir, 18));
       if (hit.near) online.sendMiss();
+      if (duel) {
+        online.sendDuelMiss(Math.round(reaction));
+        flashText(window.innerWidth / 2, window.innerHeight * 0.44, '¡FALLASTE!', 'blocked');
+      }
     }
   } else {
     const targets = hitTargets(true);
@@ -2394,7 +2727,7 @@ function hitTargets(includeGrenadePickups = false) {
 }
 
 function startReload() {
-  if (!weapon || state.reloading > 0 || state.ammo === weapon.stats.mag || state.phase !== 'play') return;
+  if (!weapon || state.reloading > 0 || state.ammo === weapon.stats.mag || state.phase !== 'play' || inDuel()) return;
   setScope(false);
   state.reloading = weapon.stats.reload;
   sfx.reload();
@@ -2538,6 +2871,9 @@ function gameOver() {
   ui.goTitle.innerHTML = 'GAME <span>OVER</span>';
   ui.goSub.innerHTML = `Llegaste a la oleada <b id="go-wave">${state.wave}</b>`;
   ui.goScore.textContent = state.score;
+  ui.goUnit.textContent = 'puntos';
+  ui.goSummary.hidden = true;
+  ui.rematchBtn.hidden = true;
   ui.goDetail.textContent = `${state.kills} eliminados · ${state.headshots} a la cabeza · ${acc}% de precisión`;
   ui.goStreak.textContent = state.bestStreak >= 2 ? `Mejor racha: ${state.bestStreak} seguidos` : '';
   const got = Object.entries(state.perks).map(([k, n]) => CARDS[k].icon + (n > 1 && CARDS[k].max > 1 ? `×${n}` : ''));
@@ -2570,6 +2906,7 @@ async function startCoopPlay(room) {
   ui.statALabel.textContent = room.mode === 'race' ? 'TIEMPO' : 'RESTAN';
   ui.statBLabel.textContent = room.mode === 'race' ? 'PUNTOS' : 'BAJAS';
   ui.retry.hidden = true;
+  ui.coopBoard.classList.remove('pvp');
   ui.coopBoard.hidden = false;
   renderCoopBoard(online.room || room);
   updateHUD();
@@ -2633,9 +2970,11 @@ function renderCoopBoard(room) {
   } else {
     head = `<div>CARRERA · ${THEMES[room.theme]?.name || ''}</div><div class="big" id="coop-timer">${fmtTime((state.coopEndAt - performance.now()) / 1000)}</div>`;
   }
-  const rows = players.slice(0, 6).map(p =>
+  // Hasta 10 jugadores: los primeros, vos y cuántos más hay (en un celular acostado no entran todos)
+  const shown = players.length <= 6 ? players : players.filter((p, i) => i < 5 || p.id === me);
+  const rows = shown.map(p =>
     `<li class="${p.id === me ? 'me' : ''}${p.down ? ' down' : ''}"><span>${esc(p.name)}</span><b>${room.mode === 'race' ? p.score : p.kills}</b></li>`
-  ).join('');
+  ).join('') + (shown.length < players.length ? `<li><span>y ${players.length - shown.length} más</span></li>` : '');
   ui.coopBoard.innerHTML = `${head}<ol>${rows}</ol>`;
 }
 
@@ -2764,10 +3103,9 @@ function handleCoopGameOver(msg) {
   for (const e of state.enemies) e.hideTelegraph();
   const room = msg.room;
   const me = room?.players?.find(p => p.id === online.playerId);
-  const isHost = room?.hostId === online.playerId;
   if (room?.mode === 'race') {
     ui.goTitle.innerHTML = 'FIN DE LA <span>CARRERA</span>';
-    ui.goSub.innerHTML = `Ganador: <b>${esc(msg.winner)}</b>`;
+    ui.goSub.innerHTML = msg.winner ? `Ganador: <b>${esc(msg.winner)}</b>` : '';
   } else if (msg.result === 'victory') {
     ui.goTitle.innerHTML = '¡HORDA <span>DERROTADA</span>!';
     ui.goSub.innerHTML = `Eliminaron <b>${room?.totalKills ?? 0}</b> enemigos entre todos`;
@@ -2776,14 +3114,15 @@ function handleCoopGameOver(msg) {
     ui.goSub.innerHTML = `Eliminaron <b>${room?.totalKills ?? 0}</b> de ${room?.hordeSize ?? '?'}`;
   }
   ui.goScore.textContent = me?.score ?? state.score;
+  ui.goUnit.textContent = 'puntos';
+  ui.goSummary.hidden = true;
   ui.goDetail.textContent = `${me?.kills ?? state.kills} bajas · ${state.headshots} a la cabeza · ${me?.deaths ?? 0} caídas`;
   ui.goRank.innerHTML = (msg.ranking || []).map((r, i) =>
     `<li class="${r.id === online.playerId ? 'me' : ''}"><span>${i + 1}. ${esc(r.name)}</span><span>${r.score} pts · ${r.kills}</span></li>`
   ).join('');
   ui.goRank.hidden = !(msg.ranking || []).length;
-  ui.goStreak.textContent = isHost ? '' : 'Esperando al anfitrión…';
   ui.retry.hidden = true;
-  ui.backLobbyBtn.hidden = !isHost;
+  updateRematchUI(room);
   ui.gameover.hidden = false;
   showBanner('', '', 0);
 }
@@ -2982,16 +3321,16 @@ ui.exit.addEventListener('click', () => exitToMenu());
 ui.retry.addEventListener('click', () => newGame());
 ui.backMenu.addEventListener('click', () => exitToMenu());
 ui.duelBtn.addEventListener('click', () => {
-  if (state.mode !== 'online' || online.room?.mode !== 'duel') return;
+  if (!inDuel() || look.hasGyro || online.room.duelPhase !== 'holster') return;
   state.duelManualReady = !state.duelManualReady;
-  ui.duelBtn.classList.toggle('ready', state.duelManualReady);
-  ui.duelBtn.textContent = state.duelManualReady ? '✓ LISTO · ESPERANDO' : 'BAJAR ARMA (LISTO)';
 });
 
 ui.rescanBtn.addEventListener('click', () => {
-  if (state.mode !== 'online' || !poseDetector.rival.required) return;
+  const lock = poseDetector.rival;
+  if (state.mode !== 'online' || !lock.required) return;
   state.triggerHeld = false;
-  poseDetector.rival.reset(true);
+  if (lock.ids.length === 1) lock.reset(lock.ids);
+  state.scanTarget = lock.pending[0] ?? lock.ids[0];
   updateScanUI();
 });
 
@@ -2999,7 +3338,7 @@ ui.rescanBtn.addEventListener('click', () => {
 let lastAcc = null;
 let lastShakeReload = 0;
 window.addEventListener('devicemotion', (e) => {
-  if (state.phase !== 'play' || !weapon || state.reloading > 0 || state.ammo >= weapon.stats.mag) return;
+  if (state.phase !== 'play' || !weapon || state.reloading > 0 || state.ammo >= weapon.stats.mag || inDuel()) return;
   const a = e.accelerationIncludingGravity;
   if (!a || a.x == null) return;
   if (lastAcc) {
@@ -3040,7 +3379,8 @@ window.addEventListener('keyup', (e) => {
 function exitToMenu() {
   setScope(false);
   hideKillcam();
-  ui.duelBtn.hidden = true;
+  stopDuelFinish();
+  document.body.classList.remove('duel');
   exitSpectate();
   streamHub.closeAll();
   state.running = false;
@@ -3054,9 +3394,14 @@ function exitToMenu() {
   renderSkinList();
   if (state.mode === 'online' || online.ws) online.disconnect();
   state.mode = 'camera';
-  state.rivalId = null;
+  state.scanTarget = null;
+  state.roundOver = false;
   poseDetector.rival.reset();
   updateScanUI();
+  updateDuelUI();
+  updateShieldUI();
+  ui.rematchBtn.hidden = true;
+  ui.goSummary.hidden = true;
   state.coop = null;
   state.coopDown = false;
   ui.coopBoard.hidden = true;
@@ -3109,7 +3454,8 @@ const prevCamPos = new THREE.Vector3();
 
 function loop(time, frame) {
   const cpuStart = performance.now();
-  const dt = Math.min(clock.getDelta(), 0.05);
+  let dt = Math.min(clock.getDelta(), 0.05);
+  if (state.slowT > 0) { state.slowT -= dt; dt *= 0.25; }
   const tSec = time * 0.001;
 
   if (state.phase === 'idle' && !renderer.xr.isPresenting) {
@@ -3177,20 +3523,17 @@ function loop(time, frame) {
           (room.mode !== 'teams' || p.team !== me?.team) &&
           (room.mode !== 'infection' || p.role !== me?.role)
         ) || null;
-        poseDetector.drawOverlay(poseCtx, ui.video, ui.poseOverlay.width, ui.poseOverlay.height, rival, crossState);
-        ui.crosshair.classList.toggle('on-target', crossState.hit || (!!crossState.bystander && needsRivalScan()));
+        const infoOf = (id) => {
+          const p = id ? playerById(id) : rival;
+          return p && { ...p, shield: shieldLeft(p) > 0, crown: p.id === room.leaderId };
+        };
+        poseDetector.drawOverlay(poseCtx, ui.video, ui.poseOverlay.width, ui.poseOverlay.height, infoOf, crossState, needsRivalScan());
+        ui.crosshair.classList.toggle('on-target', crossState.hit || (needsRivalScan() && !!crossState.bystander));
         updateScanUI();
 
-        // Duelo del Oeste: detectar si bajó el celular (pitch < -0.55) o pulsó Listo
-        if (room?.mode === 'duel' && state.onlineAlive && room.duelPhase !== 'draw') {
-          const ready = !(needsRivalScan() && poseDetector.ready) && (state.duelManualReady || look.pitch < -0.55);
-          if (ready !== state.duelReady) {
-            state.duelReady = ready;
-            online.sendDuelReady(ready);
-            ui.duelBtn.classList.toggle('ready', ready);
-            ui.duelBtn.textContent = ready ? '✓ LISTO · ESPERANDO' : 'BAJAR ARMA (LISTO)';
-          }
-        }
+        updateShieldUI();
+        updateDuelReady();
+        updateDuelUI();
         // Infección: actualizar contador de 90 s
         if (room?.mode === 'infection' && state.infectionEndAt) {
           const el = document.getElementById('coop-timer');
